@@ -1,41 +1,43 @@
 
 import os
+import io
 import sqlite3
+import traceback
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 import discord
 from discord.ext import commands
-from datetime import datetime, timezone
+from PIL import Image, ImageDraw, ImageFont
 
 # ============================================================
-# VANILLA MANAGER - NASTAVENI
+# VANILLA MANAGER
 # ============================================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "/data/vanilla.db")
+TZ = ZoneInfo("Europe/Prague")
 
-REGISTRATION_CHANNEL = "➕・vytvořit-složku"
-APPROVAL_CHANNEL = "📋・schvalovani-zamestnancu"
-EMPLOYEE_CATEGORY = "📁 Vanilla | Složky zaměstnanců"
+# ID KANÁLŮ
+REGISTRATION_CHANNEL_ID = 1577717059641544847
+APPROVAL_CHANNEL_ID = 1577740370035474645
 
-OWNER_ROLES = ["Majitel", "Spolumajitel"]
+# Kategorie osobních složek
+CATEGORY_NAME = "📁 Vanilla | Složky zaměstnanců"
+
+OWNER_ROLES = {"Majitel", "Spolumajitel"}
 ADMIN_ROLE = "Admin"
+TEAM_ROLE = "Vanilla Tým"
 
-POSITIONS = [
-    "Zk.security",
-    "Zk.barman",
-    "Tanečnice",
-    "DJ",
-    "Pokladník"
-]
-
-ROLE_ASSIGNMENTS = {
-    "Zk.security": ["Zk.security", "Sekuriťáci", "Vanilla Tým"],
-    "Zk.barman": ["Zk.barman", "Barman/ky", "Vanilla Tým"],
-    "Tanečnice": ["Tanečnice", "Tanečnice.", "Vanilla Tým"],
-    "DJ": ["DJ", "Vanilla Tým"],
-    "Pokladník": ["Pokladník", "Vanilla Tým"]
+POSITION_ROLES = {
+    "Zk.security": ["Zk.security", "Sekuriťáci", TEAM_ROLE],
+    "Zk.barman": ["Zk.barman", "Barman/ky", TEAM_ROLE],
+    "Tanečnice": ["Tanečnice", "Tanečnice.", TEAM_ROLE],
+    "DJ": ["DJ", TEAM_ROLE],
+    "Pokladník": ["Pokladník", TEAM_ROLE],
 }
 
-RATES = {
+HOURLY_RATES = {
     "Vedení Security": 60000,
     "Security": 50000,
     "Zk.security": 45000,
@@ -45,346 +47,434 @@ RATES = {
     "DJ": 50000,
     "Pokladník": 30000,
     "Tanečnice": 80000,
-    "Manažer": 70000
+    "Manažer": 70000,
 }
 
-CLOTHING = {
-    "Zk.security": "ogjejqLRPX",
-    "Security": "ogjejqLRPX",
-    "Vedení Security": "ogjejqLRPX",
-    "Zk.barman": "2aaMh9eS-r",
-    "Barman": "2aaMh9eS-r",
-    "Hl. barman": "2aaMh9eS-r",
-    "DJ": "mG87LK5-zf"
+CLOTHING_CODES = {
+    "security": "ogjejqLRPX",
+    "barman": "2aaMh9eS-r",
+    "dj": "mG87LK5-zf",
 }
 
-BADGES = {
+BADGE_TEXT = {
     "Pokladník": "/stav ~q~Vanilla Unicorn~p~~n~POKLADNÍ~n~~w~{name}",
+    "Hl. barman": "/stav ~q~Vanilla Unicorn~n~~p~HL.BARMAN~n~~w~{name}",
+    "Barman": "/stav ~q~Vanilla Unicorn~p~~n~BARMAN~n~~w~{name}",
+    "Zk.barman": "/stav ~q~Vanilla Unicorn~p~~n~ZK.BARMAN~n~~w~{name}",
     "Vedení Security": "/stav ~q~Vanilla Unicorn~n~~p~HL.SECURITY~n~~w~{name}",
     "Security": "/stav ~q~Vanilla Unicorn~p~~n~SECURITY~w~~n~{name}",
     "Zk.security": "/stav ~q~Vanilla Unicorn~p~~n~ZK.SECURITY~n~~w~{name}",
-    "Zk.barman": "/stav ~q~Vanilla Unicorn~p~~n~ZK.BARMAN~n~~w~{name}",
-    "Barman": "/stav ~q~Vanilla Unicorn~p~~n~BARMAN~n~~w~{name}",
-    "Hl. barman": "/stav ~q~Vanilla Unicorn~n~~p~HL.BARMAN~n~~w~{name}"
 }
 
-# ============================================================
-# DISCORD
-# ============================================================
+INTENTS = discord.Intents.default()
+INTENTS.members = True
+INTENTS.message_content = True
 
-intents = discord.Intents.default()
-intents.members = True
-intents.guilds = True
-intents.message_content = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
 
 # ============================================================
-# DATABASE
+# DATABÁZE
 # ============================================================
 
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.row_factory = sqlite3.Row
-cursor = db.cursor()
-
-cursor.executescript("""
-CREATE TABLE IF NOT EXISTS applications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    ooc_age TEXT,
-    ic_name TEXT,
-    ic_dob TEXT,
-    ic_phone TEXT,
-    position TEXT,
-    status TEXT DEFAULT 'pending',
-    created_at TEXT,
-    reviewed_by TEXT
-);
-
-CREATE TABLE IF NOT EXISTS employees (
-    user_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    channel_id INTEGER,
-    card_message_id INTEGER,
-    ic_name TEXT,
-    position TEXT,
-    PRIMARY KEY (user_id, guild_id)
-);
-
-CREATE TABLE IF NOT EXISTS shifts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    hourly_rate INTEGER NOT NULL,
-    paid_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    paid_by INTEGER NOT NULL,
-    paid_at TEXT NOT NULL,
-    hours REAL NOT NULL,
-    amount INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-""")
-
-# Migrace starší databáze
-columns = [row["name"] for row in cursor.execute("PRAGMA table_info(shifts)").fetchall()]
-if "paid_at" not in columns:
-    cursor.execute("ALTER TABLE shifts ADD COLUMN paid_at TEXT")
-
-db.commit()
+def db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-def now():
-    return datetime.now(timezone.utc)
+def init_db():
+    with db() as c:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                ooc_age TEXT,
+                ic_name TEXT,
+                ic_dob TEXT,
+                ic_phone TEXT,
+                position TEXT,
+                status TEXT DEFAULT 'pending',
+                review_message_id INTEGER,
+                created_at TEXT,
+                reviewed_by INTEGER
+            )
+        """)
 
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS employees (
+                user_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER,
+                card_message_id INTEGER,
+                ic_name TEXT,
+                position TEXT,
+                created_at TEXT
+            )
+        """)
 
-def now_text():
-    return now().isoformat()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                hourly_rate INTEGER NOT NULL
+            )
+        """)
 
-
-def get_employee(user_id, guild_id):
-    return cursor.execute(
-        "SELECT * FROM employees WHERE user_id=? AND guild_id=?",
-        (user_id, guild_id)
-    ).fetchone()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
 
 
 def is_management(member):
     return any(role.name in OWNER_ROLES for role in member.roles)
 
 
-def find_role(guild, name):
-    return discord.utils.get(guild.roles, name=name)
-
-
-def current_position(member):
-    names = [role.name for role in member.roles]
-    priority = [
-        "Vedení Security", "Security", "Zk.security",
-        "Hl. barman", "Barman", "Zk.barman",
-        "Tanečnice", "DJ", "Pokladník", "Manažer"
-    ]
-    for name in priority:
-        if name in names:
-            return name
-    return "Zaměstnanec"
+def has_role(member, name):
+    return any(role.name == name for role in member.roles)
 
 
 def current_rate(member):
-    position = current_position(member)
-    return RATES.get(position, 0)
+    groups = [
+        ["Vedení Security", "Security", "Zk.security"],
+        ["Hl. barman", "Barman", "Zk.barman"],
+        ["Tanečnice"],
+        ["DJ"],
+        ["Pokladník"],
+        ["Manažer"],
+    ]
+
+    for group in groups:
+        for role_name in group:
+            if has_role(member, role_name):
+                return HOURLY_RATES[role_name]
+
+    return None
 
 
-def get_unpaid(user_id, guild_id):
-    rows = cursor.execute("""
-        SELECT * FROM shifts
-        WHERE user_id=? AND guild_id=?
-        AND ended_at IS NOT NULL AND paid_at IS NULL
-    """, (user_id, guild_id)).fetchall()
+def current_badge(member, ic_name):
+    order = [
+        "Vedení Security",
+        "Security",
+        "Zk.security",
+        "Hl. barman",
+        "Barman",
+        "Zk.barman",
+        "Pokladník",
+    ]
 
+    for role_name in order:
+        if has_role(member, role_name):
+            template = BADGE_TEXT.get(role_name)
+            if template:
+                return template.format(name=ic_name)
+
+    return None
+
+
+def current_clothing(member):
+    if any(has_role(member, r) for r in (
+        "Vedení Security", "Security", "Zk.security"
+    )):
+        return CLOTHING_CODES["security"]
+
+    if any(has_role(member, r) for r in (
+        "Hl. barman", "Barman", "Zk.barman"
+    )):
+        return CLOTHING_CODES["barman"]
+
+    if has_role(member, "DJ"):
+        return CLOTHING_CODES["dj"]
+
+    return None
+
+
+def money(value):
+    return f"{value:,.0f}".replace(",", " ") + " $"
+
+
+def make_pay_image(hours, rate, total):
+    img = Image.new("RGB", (900, 470), (22, 25, 35))
+    draw = ImageDraw.Draw(img)
+
+    try:
+        title_font = ImageFont.truetype("DejaVuSans-Bold.ttf", 42)
+        font = ImageFont.truetype("DejaVuSans.ttf", 28)
+        big = ImageFont.truetype("DejaVuSans-Bold.ttf", 48)
+    except OSError:
+        title_font = font = big = ImageFont.load_default()
+
+    draw.rounded_rectangle(
+        (25, 25, 875, 445),
+        radius=28,
+        fill=(35, 40, 55),
+        outline=(120, 90, 180),
+        width=4
+    )
+
+    draw.text((65, 60), "VANILLA UNICORN",
+              font=title_font, fill=(235, 220, 255))
+    draw.text((65, 145), "ODPRACOVÁNO",
+              font=font, fill=(180, 185, 205))
+    draw.text((65, 190), hours,
+              font=big, fill=(255, 255, 255))
+    draw.text((65, 280), "HODINOVÁ SAZBA",
+              font=font, fill=(180, 185, 205))
+    draw.text((65, 320), money(rate),
+              font=font, fill=(255, 255, 255))
+    draw.text((490, 280), "CELKOVÁ VÝPLATA",
+              font=font, fill=(180, 185, 205))
+    draw.text((490, 320), money(total),
+              font=big, fill=(130, 235, 165))
+
+    output = io.BytesIO()
+    img.save(output, format="PNG")
+    output.seek(0)
+    return output
+
+
+def parse_dt(value):
+    return datetime.fromisoformat(value)
+
+
+def elapsed_hours(start, end):
+    return max(0, (end - start).total_seconds() / 3600)
+
+
+def get_employee(user_id):
+    with db() as c:
+        return c.execute(
+            "SELECT * FROM employees WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+
+
+def get_open_shift(user_id):
+    with db() as c:
+        return c.execute("""
+            SELECT * FROM shifts
+            WHERE user_id=? AND ended_at IS NULL
+            ORDER BY id DESC LIMIT 1
+        """, (user_id,)).fetchone()
+
+
+def total_pay(user_id):
     total_seconds = 0
     total_money = 0
 
+    with db() as c:
+        rows = c.execute("""
+            SELECT * FROM shifts
+            WHERE user_id=? AND ended_at IS NOT NULL
+        """, (user_id,)).fetchall()
+
     for row in rows:
-        start = datetime.fromisoformat(row["started_at"])
-        end = datetime.fromisoformat(row["ended_at"])
-        seconds = max(0, (end - start).total_seconds())
-        hours = seconds / 3600
+        seconds = elapsed_hours(
+            parse_dt(row["started_at"]),
+            parse_dt(row["ended_at"])
+        ) * 3600
+
         total_seconds += seconds
-        total_money += hours * row["hourly_rate"]
+        total_money += seconds / 3600 * row["hourly_rate"]
 
-    return rows, total_seconds / 3600, round(total_money)
-
-
-def format_hours(hours):
-    return f"{hours:.2f}".replace(".", ",")
-
-
-def get_open_shift(user_id, guild_id):
-    return cursor.execute("""
-        SELECT * FROM shifts
-        WHERE user_id=? AND guild_id=? AND ended_at IS NULL
-        ORDER BY id DESC LIMIT 1
-    """, (user_id, guild_id)).fetchone()
-
-
-async def safe_followup(interaction, content=None, **kwargs):
-    try:
-        await interaction.followup.send(content=content, ephemeral=True, **kwargs)
-    except Exception as error:
-        print("Chyba odpovědi:", repr(error))
+    return total_seconds, round(total_money)
 
 
 # ============================================================
-# REGISTRACE
+# ŽÁDOST O SLOŽKU
 # ============================================================
 
-class RegistrationModal(discord.ui.Modal, title="Registrace zaměstnance"):
-    age = discord.ui.TextInput(
+class ApplicationModal(discord.ui.Modal, title="Žádost o zaměstnaneckou složku"):
+
+    ooc_age = discord.ui.TextInput(
         label="OOC věk",
-        placeholder="Například 18",
+        placeholder="Např. 18",
         max_length=3
     )
+
     ic_name = discord.ui.TextInput(
-        label="IC jméno a příjmení",
-        placeholder="Například John Smith",
-        max_length=60
+        label="IC celé jméno",
+        placeholder="Jméno a příjmení",
+        max_length=80
     )
+
     ic_dob = discord.ui.TextInput(
         label="IC datum narození",
         placeholder="DD.MM.RRRR",
         max_length=20
     )
-    phone = discord.ui.TextInput(
-        label="IC telefon",
+
+    ic_phone = discord.ui.TextInput(
+        label="IC telefonní číslo",
         placeholder="Telefonní číslo postavy",
         max_length=30
     )
 
-    async def on_submit(self, interaction):
-        if not interaction.guild:
-            return await interaction.response.send_message(
-                "Registrace musí proběhnout na serveru.",
-                ephemeral=True
-            )
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
-        pending = cursor.execute("""
-            SELECT id FROM applications
-            WHERE user_id=? AND guild_id=? AND status='pending'
-        """, (interaction.user.id, interaction.guild.id)).fetchone()
+        with db() as c:
+            pending = c.execute("""
+                SELECT id FROM applications
+                WHERE user_id=? AND status IN ('pending', 'choosing')
+            """, (interaction.user.id,)).fetchone()
 
-        if pending:
-            return await interaction.response.send_message(
-                "Už máš podanou žádost, která čeká na schválení.",
-                ephemeral=True
-            )
+            if pending:
+                return await interaction.followup.send(
+                    "Už máš jednu žádost ve schvalování.",
+                    ephemeral=True
+                )
 
-        cursor.execute("""
-            INSERT INTO applications
-            (user_id, guild_id, ooc_age, ic_name, ic_dob, ic_phone, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            interaction.user.id,
-            interaction.guild.id,
-            str(self.age),
-            str(self.ic_name),
-            str(self.ic_dob),
-            str(self.phone),
-            now_text()
-        ))
-        db.commit()
+            c.execute("""
+                INSERT INTO applications (
+                    user_id, guild_id, ooc_age, ic_name,
+                    ic_dob, ic_phone, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                interaction.user.id,
+                interaction.guild_id,
+                str(self.ooc_age),
+                str(self.ic_name),
+                str(self.ic_dob),
+                str(self.ic_phone),
+                "choosing",
+                datetime.now(timezone.utc).isoformat()
+            ))
 
-        application_id = cursor.lastrowid
-
-        await interaction.response.send_message(
-            "Vyber si pozici, o kterou žádáš:",
-            view=PositionView(application_id),
+        await interaction.followup.send(
+            "Údaje mám. Teď vyber pracovní pozici:",
+            view=PositionSelectView(interaction.user.id),
             ephemeral=True
         )
 
 
-class PositionView(discord.ui.View):
-    def __init__(self, application_id):
-        super().__init__(timeout=300)
-        self.application_id = application_id
+class PositionSelect(discord.ui.Select):
 
-        select = discord.ui.Select(
+    def __init__(self, user_id):
+        self.user_id = user_id
+
+        options = [
+            discord.SelectOption(label=x, value=x)
+            for x in (
+                "Zk.security",
+                "Zk.barman",
+                "Tanečnice",
+                "DJ",
+                "Pokladník"
+            )
+        ]
+
+        super().__init__(
             placeholder="Vyber pracovní pozici",
-            options=[
-                discord.SelectOption(label=position, value=position)
-                for position in POSITIONS
-            ],
-            custom_id=f"vanilla:position:{application_id}"
+            options=options,
+            custom_id=f"position_select:{user_id}"
         )
-        select.callback = self.select_position
-        self.add_item(select)
 
-    async def select_position(self, interaction):
-        await interaction.response.defer(ephemeral=True)
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message(
+                "Tato žádost není tvoje.",
+                ephemeral=True
+            )
 
-        selected = interaction.data["values"][0]
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
-        cursor.execute(
-            "UPDATE applications SET position=? WHERE id=? AND user_id=?",
-            (selected, self.application_id, interaction.user.id)
-        )
-        db.commit()
+        position = self.values[0]
 
-        app = cursor.execute(
-            "SELECT * FROM applications WHERE id=?",
-            (self.application_id,)
-        ).fetchone()
+        with db() as c:
+            c.execute("""
+                UPDATE applications
+                SET position=?, status='pending'
+                WHERE user_id=? AND status='choosing'
+            """, (position, self.user_id))
+
+            app = c.execute("""
+                SELECT * FROM applications
+                WHERE user_id=? AND status='pending'
+                ORDER BY id DESC LIMIT 1
+            """, (self.user_id,)).fetchone()
 
         if not app:
-            return await safe_followup(interaction, "Žádost nebyla nalezena.")
+            return await interaction.followup.send(
+                "Žádost se nepodařilo najít. Zkus to znovu.",
+                ephemeral=True
+            )
 
-        channel = discord.utils.get(
-            interaction.guild.text_channels,
-            name=APPROVAL_CHANNEL
-        )
+        # Schvalovací kanál se hledá podle ID
+        channel = interaction.guild.get_channel(APPROVAL_CHANNEL_ID)
 
-        if not channel:
-            return await safe_followup(
-                interaction,
-                f"Nemohu najít kanál {APPROVAL_CHANNEL}. Zkontroluj jeho název."
+        if channel is None:
+            return await interaction.followup.send(
+                f"Nenašel jsem schvalovací kanál s ID {APPROVAL_CHANNEL_ID}.",
+                ephemeral=True
             )
 
         embed = discord.Embed(
-            title="NOVÁ ŽÁDOST O ZAMĚSTNÁNÍ",
-            color=discord.Color.gold(),
-            timestamp=now()
+            title="📋 NOVÁ ŽÁDOST O ZAMĚSTNÁNÍ",
+            color=discord.Color.purple()
         )
+
         embed.add_field(
             name="OOC INFORMACE",
-            value=f"Věk: {app['ooc_age']}",
-            inline=False
-        )
-        embed.add_field(
-            name="IC INFORMACE",
             value=(
-                f"Jméno: {app['ic_name']}\n"
-                f"Datum narození: {app['ic_dob']}\n"
-                f"Telefon: {app['ic_phone']}\n"
-                f"Pozice: {selected}"
+                f"**Discord:** {interaction.user.mention}\n"
+                f"**OOC věk:** {app['ooc_age']}"
             ),
             inline=False
         )
+
         embed.add_field(
-            name="ŽADATEL",
-            value=f"<@{app['user_id']}>",
+            name="IC INFORMACE",
+            value=(
+                f"**Jméno:** {app['ic_name']}\n"
+                f"**Datum narození:** {app['ic_dob']}\n"
+                f"**Telefon:** {app['ic_phone']}"
+            ),
             inline=False
+        )
+
+        embed.add_field(
+            name="POZICE",
+            value=position,
+            inline=False
+        )
+
+        embed.set_footer(
+            text=f"ID žádosti: {app['id']} • Uživatelské ID: {self.user_id}"
         )
 
         message = await channel.send(
             embed=embed,
-            view=ReviewView(self.application_id)
+            view=ReviewView(app["id"])
         )
 
-        cursor.execute(
-            "UPDATE applications SET review_message_id=? WHERE id=?",
-            (message.id, self.application_id)
+        with db() as c:
+            c.execute(
+                "UPDATE applications SET review_message_id=? WHERE id=?",
+                (message.id, app["id"])
+            )
+
+        await interaction.followup.send(
+            "Žádost byla odeslána vedení ke schválení.",
+            ephemeral=True
         )
-        db.commit()
-
-        await safe_followup(
-            interaction,
-            "Tvoje žádost byla odeslána vedení k posouzení."
-        )
 
 
-class RegistrationPanel(discord.ui.View):
+class PositionSelectView(discord.ui.View):
+
+    def __init__(self, user_id):
+        super().__init__(timeout=300)
+        self.add_item(PositionSelect(user_id))
+
+
+class RegistrationView(discord.ui.View):
+
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -392,220 +482,229 @@ class RegistrationPanel(discord.ui.View):
         label="VYTVOŘIT OSOBNÍ SLOŽKU",
         emoji="📁",
         style=discord.ButtonStyle.success,
-        custom_id="vanilla:registration"
+        custom_id="vanilla:create_folder"
     )
-    async def register(self, interaction, button):
-        await interaction.response.send_modal(RegistrationModal())
+    async def create_folder(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        await interaction.response.send_modal(ApplicationModal())
 
 
 # ============================================================
-# SCHVALOVANI ZADOSTI
+# SCHVALOVÁNÍ ŽÁDOSTÍ
 # ============================================================
 
 class ReviewView(discord.ui.View):
-    def __init__(self, application_id):
+
+    def __init__(self, app_id):
         super().__init__(timeout=None)
-        self.application_id = application_id
+        self.app_id = app_id
 
         approve = discord.ui.Button(
             label="SCHVÁLIT",
             emoji="✅",
             style=discord.ButtonStyle.success,
-            custom_id=f"vanilla:approve:{application_id}"
+            custom_id=f"vanilla:approve:{app_id}"
         )
+
         reject = discord.ui.Button(
             label="ZAMÍTNOUT",
             emoji="❌",
             style=discord.ButtonStyle.danger,
-            custom_id=f"vanilla:reject:{application_id}"
+            custom_id=f"vanilla:reject:{app_id}"
         )
 
         approve.callback = self.approve
         reject.callback = self.reject
+
         self.add_item(approve)
         self.add_item(reject)
 
-    async def approve(self, interaction):
-        await interaction.response.defer(ephemeral=True)
-
+    async def approve(self, interaction: discord.Interaction):
         if not is_management(interaction.user):
-            return await safe_followup(
-                interaction,
-                "Tuto akci může provést pouze Majitel nebo Spolumajitel."
+            return await interaction.response.send_message(
+                "Tuto akci může provést pouze Majitel nebo Spolumajitel.",
+                ephemeral=True
             )
 
-        app = cursor.execute(
-            "SELECT * FROM applications WHERE id=?",
-            (self.application_id,)
-        ).fetchone()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        with db() as c:
+            app = c.execute(
+                "SELECT * FROM applications WHERE id=?",
+                (self.app_id,)
+            ).fetchone()
 
         if not app or app["status"] != "pending":
-            return await safe_followup(interaction, "Tato žádost už byla vyřízena.")
+            return await interaction.followup.send(
+                "Tato žádost už byla vyřízena.",
+                ephemeral=True
+            )
 
         guild = interaction.guild
         member = guild.get_member(app["user_id"])
 
-        if not member:
+        if member is None:
             try:
                 member = await guild.fetch_member(app["user_id"])
             except discord.NotFound:
-                return await safe_followup(interaction, "Uživatel už není na serveru.")
-
-        role_names = ROLE_ASSIGNMENTS.get(app["position"], [])
-        roles = []
-
-        for name in role_names:
-            role = find_role(guild, name)
-            if not role:
-                return await safe_followup(
-                    interaction,
-                    f"Na serveru chybí role **{name}**. Vytvoř ji a zkus to znovu."
+                return await interaction.followup.send(
+                    "Uživatel už není na serveru.",
+                    ephemeral=True
                 )
-            if role >= guild.me.top_role:
-                return await safe_followup(
-                    interaction,
-                    f"Role **{name}** je výše než role bota. Přesuň roli bota nad ni."
-                )
-            roles.append(role)
 
-        try:
-            await member.add_roles(*roles, reason="Schválení žádosti Vanilla Manager")
-        except discord.Forbidden:
-            return await safe_followup(
-                interaction,
-                "Bot nemá oprávnění přidělit role. Zkontroluj Manage Roles a pořadí rolí."
+        missing = [
+            role_name
+            for role_name in POSITION_ROLES[app["position"]]
+            if discord.utils.get(guild.roles, name=role_name) is None
+        ]
+
+        if missing:
+            return await interaction.followup.send(
+                "Chybí tyto role: " + ", ".join(missing),
+                ephemeral=True
+            )
+
+        for role_name in POSITION_ROLES[app["position"]]:
+            role = discord.utils.get(guild.roles, name=role_name)
+            await member.add_roles(
+                role,
+                reason="Schválení žádosti Vanilla Managerem"
             )
 
         category = discord.utils.get(
             guild.categories,
-            name=EMPLOYEE_CATEGORY
+            name=CATEGORY_NAME
         )
 
-        if not category:
-            category = await guild.create_category(EMPLOYEE_CATEGORY)
+        if category is None:
+            return await interaction.followup.send(
+                f"Nemohu najít kategorii **{CATEGORY_NAME}**.",
+                ephemeral=True
+            )
 
         overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.default_role: discord.PermissionOverwrite(
+                view_channel=False
+            ),
             member: discord.PermissionOverwrite(
                 view_channel=True,
-                send_messages=True,
+                send_messages=False,
                 read_message_history=True,
-                attach_files=True
-            ),
-            guild.me: discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                manage_channels=True,
-                attach_files=True
+                attach_files=False
             )
         }
 
-        for role_name in OWNER_ROLES:
-            role = find_role(guild, role_name)
-            if role:
+        for role in guild.roles:
+            if role.name in OWNER_ROLES:
                 overwrites[role] = discord.PermissionOverwrite(
                     view_channel=True,
                     send_messages=True,
-                    read_message_history=True,
-                    manage_channels=True
+                    read_message_history=True
+                )
+            elif role.name == ADMIN_ROLE:
+                overwrites[role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=False,
+                    read_message_history=True
                 )
 
-        admin_role = find_role(guild, ADMIN_ROLE)
-        if admin_role:
-            overwrites[admin_role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=False,
-                read_message_history=True
-            )
-
-        channel_name = f"📁-{member.display_name}".lower().replace(" ", "-")[:90]
-
-        employee_channel = await guild.create_text_channel(
-            channel_name,
+        channel = await guild.create_text_channel(
+            name=f"pracovni-karta-{member.name[:15]}-{member.id % 10000}",
             category=category,
             overwrites=overwrites,
-            reason="Osobní složka zaměstnance"
+            topic=f"Osobní pracovní karta: {member} | IC: {app['ic_name']}"
         )
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO employees
-            (user_id, guild_id, channel_id, ic_name, position)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            member.id,
-            guild.id,
-            employee_channel.id,
-            app["ic_name"],
-            app["position"]
-        ))
-        cursor.execute(
-            "UPDATE applications SET status='approved', reviewed_by=? WHERE id=?",
-            (interaction.user.display_name, self.application_id)
-        )
-        db.commit()
+        with db() as c:
+            c.execute("""
+                INSERT OR REPLACE INTO employees (
+                    user_id, guild_id, channel_id,
+                    ic_name, position, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                member.id,
+                guild.id,
+                channel.id,
+                app["ic_name"],
+                app["position"],
+                datetime.now(timezone.utc).isoformat()
+            ))
 
-        await employee_channel.send(
-            content=f"{member.mention}",
-            embed=discord.Embed(
-                title="VANILLA UNICORN | ZAMĚSTNANECKÁ KARTA",
-                description=(
-                    f"**IC jméno:** {app['ic_name']}\n"
-                    f"**Pozice:** {app['position']}\n\n"
-                    "Zde najdeš svou pracovní kartu a ovládání směn."
-                ),
-                color=discord.Color.gold()
-            ),
-            view=EmployeeCardView(member.id)
+            c.execute("""
+                UPDATE applications
+                SET status='approved', reviewed_by=?
+                WHERE id=?
+            """, (interaction.user.id, self.app_id))
+
+        card = discord.Embed(
+            title="📋 OSOBNÍ PRACOVNÍ KARTA",
+            color=discord.Color.purple()
         )
 
-        cursor.execute("""
-            UPDATE employees SET card_message_id=(
-                SELECT MAX(id) FROM employees
-            ) WHERE user_id=? AND guild_id=?
-        """, (member.id, guild.id))
-        db.commit()
-
-        await safe_followup(
-            interaction,
-            f"Žádost byla schválena. Složka: {employee_channel.mention}"
+        card.description = (
+            f"**Zaměstnanec:** {member.mention}\n"
+            f"**IC jméno:** {app['ic_name']}\n"
+            f"**Pozice při nástupu:** {app['position']}\n\n"
+            "Používej tlačítka níže pro evidenci pracovní doby a informace."
         )
+
+        view = EmployeeCardView(member.id)
+        msg = await channel.send(embed=card, view=view)
+
+        with db() as c:
+            c.execute(
+                "UPDATE employees SET card_message_id=? WHERE user_id=?",
+                (msg.id, member.id)
+            )
 
         try:
             await member.send(
-                f"Tvoje žádost do Vanilla Unicorn byla schválena. "
-                f"Tvoje osobní složka je {employee_channel.mention}."
+                "Tvoje žádost do Vanilla Unicorn byla schválena. "
+                f"Osobní složku najdeš v kategorii **{CATEGORY_NAME}**."
             )
         except discord.Forbidden:
             pass
 
         try:
-            await interaction.message.edit(view=None)
+            await interaction.message.edit(view=DisabledReviewView())
         except Exception:
             pass
 
-    async def reject(self, interaction):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(
+            f"Žádost byla schválena a složka vytvořena pro {member.mention}.",
+            ephemeral=True
+        )
 
+    async def reject(self, interaction: discord.Interaction):
         if not is_management(interaction.user):
-            return await safe_followup(
-                interaction,
-                "Tuto akci může provést pouze Majitel nebo Spolumajitel."
+            return await interaction.response.send_message(
+                "Tuto akci může provést pouze Majitel nebo Spolumajitel.",
+                ephemeral=True
             )
 
-        app = cursor.execute(
-            "SELECT * FROM applications WHERE id=?",
-            (self.application_id,)
-        ).fetchone()
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if not app or app["status"] != "pending":
-            return await safe_followup(interaction, "Tato žádost už byla vyřízena.")
+        with db() as c:
+            app = c.execute(
+                "SELECT * FROM applications WHERE id=?",
+                (self.app_id,)
+            ).fetchone()
 
-        cursor.execute(
-            "UPDATE applications SET status='rejected', reviewed_by=? WHERE id=?",
-            (interaction.user.display_name, self.application_id)
-        )
-        db.commit()
+            if not app or app["status"] != "pending":
+                return await interaction.followup.send(
+                    "Tato žádost už byla vyřízena.",
+                    ephemeral=True
+                )
+
+            c.execute("""
+                UPDATE applications
+                SET status='rejected', reviewed_by=?
+                WHERE id=?
+            """, (interaction.user.id, self.app_id))
 
         member = interaction.guild.get_member(app["user_id"])
 
@@ -613,408 +712,351 @@ class ReviewView(discord.ui.View):
             try:
                 await member.send(
                     "Tvoje žádost do Vanilla Unicorn byla zamítnuta. "
-                    "Děkujeme za zájem."
+                    "Můžeš se znovu připojit a podat novou žádost."
                 )
             except discord.Forbidden:
                 pass
 
             try:
-                await member.kick(reason="Žádost o zaměstnání byla zamítnuta.")
+                await member.kick(
+                    reason="Žádost o zaměstnání ve Vanilla Unicorn byla zamítnuta."
+                )
             except discord.Forbidden:
-                pass
-
-        await safe_followup(interaction, "Žádost byla zamítnuta.")
+                await interaction.followup.send(
+                    "Žádost byla zamítnuta, ale bot nemá oprávnění Kick Members.",
+                    ephemeral=True
+                )
+                return
 
         try:
-            await interaction.message.edit(view=None)
+            await interaction.message.edit(view=DisabledReviewView())
         except Exception:
             pass
 
+        await interaction.followup.send(
+            "Žádost byla zamítnuta.",
+            ephemeral=True
+        )
+
+
+class DisabledReviewView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+        button = discord.ui.Button(
+            label="VYŘÍZENO",
+            disabled=True
+        )
+
+        self.add_item(button)
+
 
 # ============================================================
-# ZAMESTNANECKA KARTA A TLACITKA
+# OSOBNÍ PRACOVNÍ KARTA
 # ============================================================
 
 class EmployeeCardView(discord.ui.View):
-    def __init__(self, employee_id):
+
+    def __init__(self, user_id):
         super().__init__(timeout=None)
-        self.employee_id = employee_id
+        self.user_id = int(user_id)
 
-        self.add_button(
-            "ZAČÍT PRACOVNÍ DOBU", "▶", discord.ButtonStyle.success,
-            "start", 0
-        )
-        self.add_button(
-            "UKONČIT PRACOVNÍ DOBU", "⏹", discord.ButtonStyle.danger,
-            "end", 0
-        )
+        self.add_item(discord.ui.Button(
+            label="ZAČÍT PRACOVNÍ DOBU",
+            emoji="▶",
+            style=discord.ButtonStyle.success,
+            custom_id=f"vanilla:start:{user_id}",
+            row=0
+        ))
 
-        employee = None
-        for row in cursor.execute(
-            "SELECT * FROM employees WHERE user_id=?",
-            (employee_id,)
-        ).fetchall():
-            employee = row
-            break
+        self.add_item(discord.ui.Button(
+            label="UKONČIT PRACOVNÍ DOBU",
+            emoji="⏹",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"vanilla:end:{user_id}",
+            row=0
+        ))
 
-        position = employee["position"] if employee else ""
+        emp = get_employee(user_id)
+        position = emp["position"] if emp else ""
 
         if position != "Tanečnice":
-            self.add_button(
-                "OBLEČENÍ", "👕", discord.ButtonStyle.secondary,
-                "clothes", 1
-            )
-            self.add_button(
-                "VISAČKA", "🪪", discord.ButtonStyle.secondary,
-                "badge", 1
-            )
+            self.add_item(discord.ui.Button(
+                label="OBLEČENÍ",
+                emoji="👕",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"vanilla:clothes:{user_id}",
+                row=1
+            ))
 
-        self.add_button(
-            "MOJE VÝPLATA", "💰", discord.ButtonStyle.primary,
-            "pay", 2
+            self.add_item(discord.ui.Button(
+                label="VISAČKA",
+                emoji="🪪",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"vanilla:badge:{user_id}",
+                row=1
+            ))
+
+        self.add_item(discord.ui.Button(
+            label="MOJE VÝPLATA",
+            emoji="💰",
+            style=discord.ButtonStyle.success,
+            custom_id=f"vanilla:pay:{user_id}",
+            row=2
+        ))
+
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.callback = self.dispatch
+
+    async def interaction_check(self, interaction):
+        if (
+            interaction.user.id == self.user_id
+            or is_management(interaction.user)
+        ):
+            return True
+
+        await interaction.response.send_message(
+            "Tato pracovní karta není tvoje.",
+            ephemeral=True
         )
-        self.add_button(
-            "VYPLATIT", "💸", discord.ButtonStyle.success,
-            "payout", 2
-        )
+        return False
 
-    def add_button(self, label, emoji, style, action, row):
-        button = discord.ui.Button(
-            label=label,
-            emoji=emoji,
-            style=style,
-            row=row,
-            custom_id=f"vanilla:employee:{action}:{self.employee_id}"
-        )
+    async def dispatch(self, interaction: discord.Interaction):
+        custom = interaction.data.get("custom_id", "")
+        action = custom.split(":")[1]
 
-        async def callback(interaction):
-            await self.dispatch(interaction, action)
+        member = interaction.guild.get_member(self.user_id)
 
-        button.callback = callback
-        self.add_item(button)
-
-    async def dispatch(self, interaction, action):
-        # Odpověď se potvrdí ihned, aby Discord nehlásil timeout.
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
-        guild = interaction.guild
-        member = guild.get_member(self.employee_id)
-
-        if not member:
-            try:
-                member = await guild.fetch_member(self.employee_id)
-            except discord.NotFound:
-                return await safe_followup(interaction, "Zaměstnanec nebyl nalezen.")
-
-        manager = is_management(interaction.user)
-
-        if action == "payout":
-            if not manager:
-                return await safe_followup(
-                    interaction,
-                    "Výplatu může provádět pouze Majitel nebo Spolumajitel."
-                )
-
-            rows, hours, amount = get_unpaid(member.id, guild.id)
-
-            if amount <= 0 or not rows:
-                return await safe_followup(
-                    interaction,
-                    "Tento zaměstnanec momentálně nemá žádnou nevyplacenou výplatu."
-                )
-
-            await safe_followup(
-                interaction,
-                f"**Výplata pro {member.mention}**\n"
-                f"Odpracováno: **{format_hours(hours)} hodin**\n"
-                f"K vyplacení: **{amount:,} $**".replace(",", " "),
-                view=ConfirmPayoutView(member.id, guild.id, interaction.user.id, amount, hours)
-            )
-            return
-
-        if interaction.user.id != self.employee_id and not manager:
-            return await safe_followup(
-                interaction,
-                "Tuto zaměstnaneckou kartu může používat pouze její majitel."
+        if member is None:
+            return await interaction.response.send_message(
+                "Zaměstnanec nebyl nalezen.",
+                ephemeral=True
             )
 
         if action == "start":
-            if get_open_shift(member.id, guild.id):
-                return await safe_followup(
-                    interaction,
-                    "Pracovní dobu už máš spuštěnou."
+            if get_open_shift(self.user_id):
+                return await interaction.response.send_message(
+                    "Pracovní dobu už máš spuštěnou.",
+                    ephemeral=True
                 )
 
             rate = current_rate(member)
-            if rate <= 0:
-                return await safe_followup(
-                    interaction,
-                    "Nepodařilo se zjistit hodinovou mzdu. Zkontroluj pracovní roli."
+
+            if rate is None:
+                return await interaction.response.send_message(
+                    "Nemáš přiřazenou platovou roli. Kontaktuj vedení.",
+                    ephemeral=True
                 )
 
-            cursor.execute("""
-                INSERT INTO shifts (user_id, guild_id, started_at, hourly_rate)
-                VALUES (?, ?, ?, ?)
-            """, (member.id, guild.id, now_text(), rate))
-            db.commit()
+            now = datetime.now(timezone.utc).isoformat()
 
-            return await safe_followup(
-                interaction,
-                f"✅ Pracovní doba byla zahájena.\nHodinová mzda: **{rate:,} $**".replace(",", " ")
+            with db() as c:
+                c.execute("""
+                    INSERT INTO shifts (user_id, started_at, hourly_rate)
+                    VALUES (?, ?, ?)
+                """, (self.user_id, now, rate))
+
+            return await interaction.response.send_message(
+                f"✅ Pracovní doba zahájena. "
+                f"Tvoje aktuální sazba: **{money(rate)} / hod.**",
+                ephemeral=True
             )
 
         if action == "end":
-            shift = get_open_shift(member.id, guild.id)
+            shift = get_open_shift(self.user_id)
 
             if not shift:
-                return await safe_followup(
-                    interaction,
-                    "Nemáš spuštěnou pracovní dobu."
+                return await interaction.response.send_message(
+                    "Nemáš spuštěnou pracovní dobu.",
+                    ephemeral=True
                 )
 
-            end = now()
-            start = datetime.fromisoformat(shift["started_at"])
-            hours = (end - start).total_seconds() / 3600
-            amount = round(hours * shift["hourly_rate"])
+            now = datetime.now(timezone.utc)
 
-            cursor.execute(
-                "UPDATE shifts SET ended_at=? WHERE id=?",
-                (end.isoformat(), shift["id"])
-            )
-            db.commit()
+            with db() as c:
+                c.execute(
+                    "UPDATE shifts SET ended_at=? WHERE id=?",
+                    (now.isoformat(), shift["id"])
+                )
 
-            return await safe_followup(
-                interaction,
-                f"⏹ Pracovní doba byla ukončena.\n"
-                f"Odpracováno: **{format_hours(hours)} hodin**\n"
-                f"Výdělek za směnu: **{amount:,} $**".replace(",", " ")
+            duration = elapsed_hours(
+                parse_dt(shift["started_at"]),
+                now
             )
 
-        if action == "pay":
-            rows, hours, amount = get_unpaid(member.id, guild.id)
-
-            open_shift = get_open_shift(member.id, guild.id)
-            extra = "\n⚠️ Aktuálně máš spuštěnou směnu, která zatím není započítána." if open_shift else ""
-
-            return await safe_followup(
-                interaction,
-                f"💰 **MOJE VÝPLATA**\n"
-                f"Odpracováno: **{format_hours(hours)} hodin**\n"
-                f"K vyplacení: **{amount:,} $**"
-                f"{extra}".replace(",", " ")
+            return await interaction.response.send_message(
+                f"⏹ Pracovní doba ukončena. "
+                f"Odpracováno: **{duration:.2f} h**.",
+                ephemeral=True
             )
 
         if action == "clothes":
-            position = current_position(member)
-            code = CLOTHING.get(position)
+            code = current_clothing(member)
 
             if not code:
-                return await safe_followup(
-                    interaction,
-                    "Pro tvoji aktuální pozici není nastavený kód oblečení."
+                return await interaction.response.send_message(
+                    "Pro tvoji aktuální pozici není oblečení nastavené.",
+                    ephemeral=True
                 )
 
-            return await safe_followup(
-                interaction,
-                f"👕 **KÓD OBLEČENÍ – {position}**\n```{code}```"
+            return await interaction.response.send_message(
+                f"👕 **KÓD OBLEČENÍ**\n```{code}```",
+                ephemeral=True
             )
 
         if action == "badge":
-            position = current_position(member)
-            template = BADGES.get(position)
+            emp = get_employee(self.user_id)
 
-            if not template:
-                return await safe_followup(
-                    interaction,
-                    "Pro tvoji aktuální pozici není nastavená visačka."
+            badge = current_badge(
+                member,
+                emp["ic_name"] if emp else "Jméno"
+            )
+
+            if not badge:
+                return await interaction.response.send_message(
+                    "Pro tvoji aktuální pozici není visačka nastavena.",
+                    ephemeral=True
                 )
 
-            employee = get_employee(member.id, guild.id)
-            ic_name = employee["ic_name"] if employee else member.display_name
-            command = template.format(name=ic_name)
+            return await interaction.response.send_message(
+                f"🪪 **TVOJE VISAČKA**\n```{badge}```",
+                ephemeral=True
+            )
 
-            return await safe_followup(
-                interaction,
-                f"🪪 **TVOJE VISAČKA**\n```{command}```"
+        if action == "pay":
+            seconds, total = total_pay(self.user_id)
+            hours = f"{seconds / 3600:.2f} h"
+            rate = current_rate(member) or 0
+
+            image_file = discord.File(
+                make_pay_image(hours, rate, total),
+                filename="vyplata.png"
+            )
+
+            return await interaction.response.send_message(
+                file=image_file,
+                ephemeral=True
             )
 
 
 # ============================================================
-# POTVRZENI VYPLATY
+# BOT
 # ============================================================
 
-class ConfirmPayoutView(discord.ui.View):
-    def __init__(self, employee_id, guild_id, manager_id, amount, hours):
-        super().__init__(timeout=120)
-        self.employee_id = employee_id
-        self.guild_id = guild_id
-        self.manager_id = manager_id
-        self.amount = amount
-        self.hours = hours
+class VanillaBot(commands.Bot):
 
-    @discord.ui.button(
-        label="POTVRDIT VYPLACENÍ",
-        emoji="✅",
-        style=discord.ButtonStyle.success,
-        custom_id="vanilla:payout:confirm"
-    )
-    async def confirm(self, interaction, button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+    async def setup_hook(self):
+        init_db()
 
-        if not is_management(interaction.user):
-            return await safe_followup(
-                interaction,
-                "Výplatu může potvrdit pouze Majitel nebo Spolumajitel."
-            )
+        self.add_view(RegistrationView())
 
-        rows, hours, amount = get_unpaid(self.employee_id, self.guild_id)
+        with db() as c:
+            employees = c.execute(
+                "SELECT user_id FROM employees"
+            ).fetchall()
 
-        if not rows or amount <= 0:
-            return await safe_followup(
-                interaction,
-                "Tato výplata už byla zpracována nebo nemá žádnou částku."
-            )
+            apps = c.execute("""
+                SELECT id FROM applications
+                WHERE status='pending'
+            """).fetchall()
 
-        # Vždy použijeme aktuální částku, ne starou částku z otevřeného okna.
-        paid_at = now_text()
+        for row in employees:
+            self.add_view(EmployeeCardView(row["user_id"]))
 
-        cursor.execute("""
-            UPDATE shifts SET paid_at=?
-            WHERE user_id=? AND guild_id=?
-            AND ended_at IS NOT NULL AND paid_at IS NULL
-        """, (paid_at, self.employee_id, self.guild_id))
+        for row in apps:
+            self.add_view(ReviewView(row["id"]))
 
-        cursor.execute("""
-            INSERT INTO payments
-            (user_id, guild_id, paid_by, paid_at, hours, amount)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            self.employee_id,
-            self.guild_id,
-            interaction.user.id,
-            paid_at,
-            hours,
-            amount
-        ))
-        db.commit()
-
-        employee = interaction.guild.get_member(self.employee_id)
-
-        await safe_followup(
-            interaction,
-            f"✅ Výplata pro {employee.mention if employee else 'zaměstnance'} "
-            f"byla označena jako vyplacená.\n"
-            f"**Vyplaceno: {amount:,} $**".replace(",", " ")
-        )
-
-        if employee:
-            try:
-                await employee.send(
-                    f"✅ **Tvoje výplata byla úspěšně vyplacena!**\n"
-                    f"Částka: **{amount:,} $**\n"
-                    f"Odpracováno: **{format_hours(hours)} hodin**".replace(",", " ")
-                )
-            except discord.Forbidden:
-                pass
-
-        button.disabled = True
-        try:
-            await interaction.message.edit(view=self)
-        except Exception:
-            pass
+        await self.tree.sync()
 
 
-# ============================================================
-# PANEL A OBNOVENI PO RESTARTU
-# ============================================================
-
-async def ensure_registration_panel(guild):
-    channel = discord.utils.get(
-        guild.text_channels,
-        name=REGISTRATION_CHANNEL
-    )
-
-    if not channel:
-        print(f"CHYBA: Není nalezen kanál {REGISTRATION_CHANNEL}")
-        return
-
-    saved = cursor.execute(
-        "SELECT value FROM settings WHERE key=?",
-        (f"panel_{guild.id}",)
-    ).fetchone()
-
-    if saved:
-        try:
-            await channel.fetch_message(int(saved["value"]))
-            return
-        except (discord.NotFound, discord.HTTPException, ValueError):
-            pass
-
-    embed = discord.Embed(
-        title="VANILLA UNICORN | NÁBOR",
-        description=(
-            "Chceš se stát součástí našeho týmu?\n\n"
-            "Klikni na tlačítko níže a vyplň registrační formulář.\n"
-            "Po odeslání bude tvoje žádost předána vedení."
-        ),
-        color=discord.Color.gold()
-    )
-    message = await channel.send(embed=embed, view=RegistrationPanel())
-
-    cursor.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-        (f"panel_{guild.id}", str(message.id))
-    )
-    db.commit()
+bot = VanillaBot(
+    command_prefix="!",
+    intents=INTENTS
+)
 
 
 @bot.event
 async def on_ready():
     print(f"Vanilla Manager přihlášen jako {bot.user}")
 
-    # Trvalé tlačítko registračního panelu
-    bot.add_view(RegistrationPanel())
 
-    # Obnovení tlačítek schvalování a zaměstnaneckých karet
-    for app in cursor.execute(
-        "SELECT id FROM applications WHERE status='pending'"
-    ).fetchall():
-        bot.add_view(ReviewView(app["id"]))
+# ============================================================
+# PŘÍKAZY
+# ============================================================
 
-    employees = cursor.execute(
-        "SELECT user_id FROM employees"
-    ).fetchall()
+@bot.tree.command(
+    name="nastavit_panel",
+    description="Vytvoří panel pro žádosti o zaměstnání."
+)
+async def nastavit_panel(interaction: discord.Interaction):
+    if not is_management(interaction.user):
+        return await interaction.response.send_message(
+            "Tento příkaz může použít pouze Majitel nebo Spolumajitel.",
+            ephemeral=True
+        )
 
-    for employee in employees:
-        bot.add_view(EmployeeCardView(employee["user_id"]))
+    # Kanály se hledají podle ID, ne podle názvu.
+    channel = interaction.guild.get_channel(
+        REGISTRATION_CHANNEL_ID
+    )
 
-    for guild in bot.guilds:
-        try:
-            await ensure_registration_panel(guild)
-        except Exception as error:
-            print("Chyba při vytváření registračního panelu:", repr(error))
+    approval = interaction.guild.get_channel(
+        APPROVAL_CHANNEL_ID
+    )
+
+    if channel is None:
+        return await interaction.response.send_message(
+            f"Nenašel jsem registrační kanál s ID {REGISTRATION_CHANNEL_ID}.",
+            ephemeral=True
+        )
+
+    if approval is None:
+        return await interaction.response.send_message(
+            f"Nenašel jsem schvalovací kanál s ID {APPROVAL_CHANNEL_ID}.",
+            ephemeral=True
+        )
+
+    embed = discord.Embed(
+        title="📁 VANILLA UNICORN | NÁBOR",
+        description=(
+            "Chceš se stát součástí našeho týmu? "
+            "Klikni na tlačítko níže a vyplň žádost "
+            "o vytvoření osobní složky."
+        ),
+        color=discord.Color.purple()
+    )
+
+    await channel.send(
+        embed=embed,
+        view=RegistrationView()
+    )
+
+    await interaction.response.send_message(
+        "Panel byl vytvořen.",
+        ephemeral=True
+    )
 
 
-@bot.event
-async def on_member_remove(member):
-    # Zaměstnanecké záznamy se nemažou, aby zůstala zachována historie.
-    pass
-
-
-@bot.event
-async def on_error(event, *args, **kwargs):
-    import traceback
-    print(f"CHYBA V EVENTU {event}")
-    traceback.print_exc()
+@bot.tree.command(
+    name="vanilla_info",
+    description="Zobrazí základní informace o Vanilla Managerovi."
+)
+async def vanilla_info(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "Vanilla Manager běží. Panel vytvoří vedení příkazem `/nastavit_panel`.",
+        ephemeral=True
+    )
 
 
 # ============================================================
-# START
+# SPUŠTĚNÍ
 # ============================================================
 
 if not TOKEN:
     raise RuntimeError(
-        "Chybí proměnná DISCORD_TOKEN. Nastav ji v Railway Variables."
+        "Chybí proměnná prostředí DISCORD_TOKEN. Nastav ji v Railway."
     )
 
 bot.run(TOKEN)
