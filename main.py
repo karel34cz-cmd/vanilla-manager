@@ -617,30 +617,6 @@ async def ac_scheduler():
         for check in expired:
             await ac_finish(guild, check)
 
-        monday = (
-            now - timedelta(days=now.weekday())
-        ).replace(
-            hour=18,
-            minute=0,
-            second=0,
-            microsecond=0
-        )
-
-        tuesday = monday + timedelta(hours=24)
-
-        if monday <= now < tuesday:
-
-            existing = query(
-                "SELECT id FROM ac_weeks WHERE week=?",
-                (ac_week_key(now),)
-            )
-
-            if not existing:
-
-                await ac_create(
-                    guild,
-                    scheduled=monday
-                )
 
     except Exception:
 
