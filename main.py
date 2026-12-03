@@ -985,7 +985,8 @@ class WorkView(SafeView):
             "Barman": "BARMAN",
             "Hlavní barman": "HL.BARMAN",
             "DJ": "DJ",
-            "Manažer": "MANAŽER"
+            "Manažer": "MANAŽER",
+            "Tanečnice": "TANEČNICE"
         }
 
         if pos not in labels:
