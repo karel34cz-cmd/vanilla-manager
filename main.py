@@ -301,7 +301,7 @@ async def refresh(g, u):
 
     if m and position(m)[0] == "Tanečnice":
         for item in list(view.children):
-            if item.custom_id in ("vm2:clothes", "vm2:badge"):
+           if item.custom_id == "vm2:clothes":
                 view.remove_item(item)
 
     try:
