@@ -801,10 +801,20 @@ class ReviewView(SafeView):
                         i, "Chybí role: " + missing
                     )
 
-                await m.add_roles(
-                    *roles,
-                    reason="Vanilla registrace"
-                )
+
+                for r in roles:
+                    logging.info("Prideluji roli: %s (%s)", r.name, r.id)
+                    try:
+                        await m.add_roles(
+                            r,
+                            reason="Vanilla registrace"
+                        )
+                    except discord.Forbidden:
+                        logging.exception("Nelze pridelit roli: %s", r.name)
+                        return await respond(
+                            i, f"❌ Nelze přidělit roli: {r.name}"
+                        )
+
                 m = await i.guild.fetch_member(m.id)
                 await folder(
                     i.guild,
