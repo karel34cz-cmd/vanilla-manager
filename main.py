@@ -152,7 +152,7 @@ def write(sql, args=()):
 
 def owner(m):
     return any(
-        r.name.casefold() in ("majitel", "spolumajitel")
+    r.name.casefold() in ("majitel", "spolumajitel", "spolumajitelka")
         for r in m.roles
     )
 
@@ -299,11 +299,24 @@ async def refresh(g, u):
     em = card(g, e, m)
     view = WorkView()
 
-    if m and position(m)[0] == "Tanečnice":
-        for item in list(view.children):
-           if item.custom_id == "vm2:clothes":
-                view.remove_item(item)
+    if m:
+        roles = {r.name.casefold() for r in m.roles}
 
+        if roles & {"majitel", "spolumajitel", "spolumajitelka"}:
+            em = discord.Embed(
+                title="🦄 VANILLA UNICORN | VEDENÍ",
+                description=f"**IC jméno:** {e['name']}",
+                color=0x9B59B6
+            )
+
+            for item in list(view.children):
+                if item.custom_id != "vm2:badge":
+                    view.remove_item(item)
+
+        elif position(m)[0] == "Tanečnice":
+            for item in list(view.children):
+                if item.custom_id == "vm2:clothes":
+                    view.remove_item(item)
     try:
         if not e["card"]:
             raise TypeError("Chybí karta")
@@ -355,7 +368,7 @@ async def folder(g, m, name):
 
     for r in g.roles:
         if r.name.casefold() in (
-            "majitel", "spolumajitel", "admin"
+        "majitel", "spolumajitel", "spolumajitelka", "admin"
         ):
             perms[r] = discord.PermissionOverwrite(
                 view_channel=True,
@@ -975,7 +988,25 @@ class WorkView(SafeView):
             return await respond(i, "Člen nenalezen.")
 
         pos, _ = position(m)
+        
+        roles = {r.name.casefold() for r in m.roles}
+        if "majitel" in roles:
+            return await respond(
+                i,
+                f"```/stav ~q~Vanilla Unicorn~n~~p~MAJITEL~w~~n~{e['name']}```"
+            )
 
+        if "spolumajitel" in roles or "spolumajitelka" in roles:
+            return await respond(
+                i,
+                f"```/stav ~q~Vanilla Unicorn~n~~p~SPOLUMAJITELKA~n~~w~{e['name']}```"
+            )
+
+        if "manažer" in roles:
+            return await respond(
+                i,
+                f"```/stav ~q~Vanilla Unicorn~n~~p~MANAZER~n~~w~{e['name']}```"
+            )
         labels = {
             "Pokladník": "POKLADNÍ",
             "Vedení Security": "HL.SECURITY",
@@ -1275,7 +1306,7 @@ class AbsenceModal(
             roles = [
                 r for r in i.guild.roles
                 if r.name.casefold() in (
-                    "majitel", "spolumajitel"
+                "majitel", "spolumajitel", "spolumajitelka"
                 )
             ]
 
@@ -1760,7 +1791,31 @@ async def command_error(i, error):
         "a oprávnění bota."
     )
 
+@bot.tree.command(
+    name="vytvorit_slozku_vedeni",
+    description="Vytvoří osobní složku vedení."
+)
+async def vytvorit_slozku_vedeni(
+    i: discord.Interaction,
+    clen: discord.Member,
+    jmeno: str
+):
+    if not owner(i.user):
+        return await respond(i, "Bez oprávnění.")
 
+    roles = {r.name.casefold() for r in clen.roles}
+
+    if not roles & {"majitel", "spolumajitel", "spolumajitelka"}:
+        return await respond(i, "Člen nemá roli vedení.")
+
+    await i.response.defer(ephemeral=True)
+
+    ch = await folder(i.guild, clen, jmeno)
+
+    await respond(
+        i,
+        f"Složka vedení vytvořena: {ch.mention}"
+    )
 # ==========================================
 # SPUŠTĚNÍ VANILLA MANAGERU
 # ==========================================
