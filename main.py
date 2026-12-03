@@ -79,6 +79,12 @@ STRIKES_CHANNEL = 1578172789553102998
 STRIKES_HISTORY_CHANNEL = 1578172831743610880
 MAX_STRIKES = 3
 EMPLOYEE_OVERVIEW_CHANNEL = 1578183418565623899
+ECONOMY_CHANNEL = 1578185844710445147
+INCOME_CHANNEL = 1578185878420070490
+EXPENSE_CHANNEL = 1578185904084877444
+CLOSING_CHANNEL = 1578185932857806888
+WEEKLY_STATS_CHANNEL = 1578185966877810758
+MONTHLY_STATS_CHANNEL = 1578185991317889106
 db.execute("""
 CREATE TABLE IF NOT EXISTS strikes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,6 +101,82 @@ CREATE TABLE IF NOT EXISTS strikes (
 """)
 
 db.commit()
+
+# ==========================================
+# VANILLA | EKONOMICKA DATABAZE
+# ==========================================
+
+db.executescript("""
+
+CREATE TABLE IF NOT EXISTS economy_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    opened_at INTEGER NOT NULL,
+    opened_by INTEGER NOT NULL,
+    closed_at INTEGER,
+    closed_by INTEGER,
+    customers INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    total_income INTEGER DEFAULT 0,
+    total_expenses INTEGER DEFAULT 0,
+    total_wages INTEGER DEFAULT 0,
+    profit INTEGER DEFAULT 0,
+    employee_count INTEGER DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS economy_one_open
+ON economy_sessions(g)
+WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS economy_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    session_id INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    category TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount > 0),
+    description TEXT,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    removed_by INTEGER,
+    removed_at INTEGER,
+    remove_reason TEXT,
+    message_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS economy_shifts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    u INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL,
+    rate INTEGER NOT NULL,
+    seconds INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    UNIQUE(g, u, started_at)
+);
+
+CREATE TABLE IF NOT EXISTS economy_customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    session_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount > 0),
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS economy_panels (
+    g INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL
+);
+
+""")
+
+db.commit()
+
+
 
 
 adb = sqlite3.connect(DATA / "omluvenky.db")
@@ -973,16 +1055,38 @@ class WorkView(SafeView):
                 sec = max(0, now - e["started"])
                 amount = sec * e["rate"] // 3600
 
-                write(
-                    """
-                    UPDATE employees
-                    SET started=NULL,
-                    seconds=seconds+?,
-                    earned=earned+?
-                    WHERE g=? AND u=?
-                    """,
-                    (sec, amount, e["g"], e["u"])
-                )
+
+                with db:
+                    db.execute(
+                        """
+                        INSERT INTO economy_shifts
+                        (g,u,name,started_at,ended_at,
+                        rate,seconds,amount)
+                        VALUES(?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            e["g"],
+                            e["u"],
+                            e["name"],
+                            e["started"],
+                            now,
+                            e["rate"],
+                            sec,
+                            amount
+                        )
+                    )
+
+                    db.execute(
+                        """
+                        UPDATE employees
+                        SET started=NULL,
+                        seconds=seconds+?,
+                        earned=earned+?
+                        WHERE g=? AND u=?
+                        """,
+                        (sec, amount, e["g"], e["u"])
+                    )
+
 
                 msg = (
                     f"🔴 Směna ukončena.\n"
@@ -2592,6 +2696,9 @@ class Bot(commands.Bot):
 
         self.add_view(StrikesView())
         self.add_view(ManagementView())
+        self.add_view(EconomyView())
+        self.add_view(EconomyWeeklyView())
+        self.add_view(EconomyMonthlyView())
 
         guild = discord.Object(id=SERVER_ID)
 
@@ -3844,6 +3951,3014 @@ async def nastavit_prehled(i: discord.Interaction):
     await respond(
         i,
         f"✅ Management panel nastaven v {ch.mention}"
+    )
+
+
+
+# ==========================================
+# VANILLA | OTEVIRANI PODNIKU
+# ==========================================
+
+def economy_allowed(i):
+    return (
+        i.guild is not None
+        and i.guild.id == SERVER_ID
+        and isinstance(i.user, discord.Member)
+        and (
+            owner(i.user)
+            or any(
+                r.name.casefold() == "pokladník"
+                for r in i.user.roles
+            )
+        )
+    )
+
+
+def economy_session(g):
+    return one(
+        "SELECT * FROM economy_sessions "
+        "WHERE g=? AND status='open'",
+        (g,)
+    )
+
+
+async def economy_open(i):
+
+    if not economy_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení a pokladníci."
+        )
+
+    await defer(i)
+
+    if economy_session(i.guild.id):
+        return await respond(
+            i, "⚠️ Podnik je již otevřený."
+        )
+
+    now = int(time.time())
+
+    try:
+        session_id = write(
+            """
+            INSERT INTO economy_sessions
+            (g,opened_at,opened_by,status)
+            VALUES(?,?,?,'open')
+            """,
+            (i.guild.id, now, i.user.id)
+        ).lastrowid
+
+    except sqlite3.IntegrityError:
+        db.rollback()
+        return await respond(
+            i, "⚠️ Podnik je již otevřený."
+        )
+
+    await respond(
+        i,
+        f"🟢 Vanilla Unicorn byl otevřen.\n"
+        f"📋 Provoz #{session_id}\n"
+        f"🕒 Otevřeno: <t:{now}:f>\n"
+        f"👤 Otevřel: {i.user.mention}"
+    )
+
+
+
+# ==========================================
+# VANILLA | EVIDENCE PRIJMU
+# ==========================================
+
+INCOME_CATEGORIES = [
+    "Vstupné",
+    "Prodej nápojů",
+    "VIP vstupy",
+    "Ostatní příjmy"
+]
+
+
+async def economy_income(i):
+
+    if not economy_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení a pokladníci."
+        )
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+        return await respond(
+            i, "❌ Podnik není otevřený."
+        )
+
+    await i.response.send_message(
+        "💵 Vyber kategorii příjmu:",
+        view=IncomeCategoryView(
+            i.user.id, session["id"]
+        ),
+        ephemeral=True
+    )
+
+
+class IncomeCategoryView(SafeView):
+
+    def __init__(self, user_id, session_id):
+
+        super().__init__(timeout=300)
+
+        self.user_id = user_id
+        self.session_id = session_id
+
+    @discord.ui.select(
+        placeholder="Vyber kategorii příjmu...",
+        options=[
+            discord.SelectOption(label=x)
+            for x in INCOME_CATEGORIES
+        ]
+    )
+    async def select_category(self, i, select):
+
+        if (
+            not economy_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session or session["id"] != self.session_id:
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        await i.response.send_modal(
+            IncomeModal(
+                select.values[0],
+                self.session_id
+            )
+        )
+
+
+class IncomeModal(
+    discord.ui.Modal,
+    title="Vanilla | Přidat příjem"
+):
+
+    amount = discord.ui.TextInput(
+        label="Částka v $",
+        placeholder="Například 150000",
+        max_length=20,
+        required=True
+    )
+
+    description = discord.ui.TextInput(
+        label="Popis příjmu",
+        placeholder="Například vstupné od zákazníků",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+        required=False
+    )
+
+    def __init__(self, category, session_id):
+
+        super().__init__()
+
+        self.category = category
+        self.session_id = session_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not economy_allowed(i):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        raw = self.amount.value.replace(" ", "").strip()
+
+        try:
+            amount = int(raw)
+
+            if amount <= 0 or amount > 1000000000000:
+                raise ValueError()
+
+        except ValueError:
+            return await respond(
+                i, "❌ Zadej platnou kladnou částku."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session or session["id"] != self.session_id:
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        now = int(time.time())
+
+        description = (
+            self.description.value.strip()
+            or "Bez popisu"
+        )
+
+        transaction_id = write(
+            """
+            INSERT INTO economy_transactions
+            (g,session_id,type,category,amount,
+            description,created_by,created_at)
+            VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (
+                i.guild.id,
+                self.session_id,
+                "income",
+                self.category,
+                amount,
+                description,
+                i.user.id,
+                now
+            )
+        ).lastrowid
+
+        em = discord.Embed(
+            title="💵 VANILLA | NOVÝ PŘÍJEM",
+            color=0x2ECC71
+        )
+
+        em.add_field(
+            name="📋 Kategorie",
+            value=self.category,
+            inline=True
+        )
+
+        em.add_field(
+            name="💰 Částka",
+            value=money(amount),
+            inline=True
+        )
+
+        em.add_field(
+            name="📝 Popis",
+            value=description,
+            inline=False
+        )
+
+        em.add_field(
+            name="👤 Zaznamenal",
+            value=i.user.mention,
+            inline=True
+        )
+
+        em.add_field(
+            name="🕒 Datum",
+            value=f"<t:{now}:f>",
+            inline=True
+        )
+
+        em.add_field(
+            name="🦄 Provoz",
+            value=f"#{self.session_id}",
+            inline=True
+        )
+
+        em.set_footer(
+            text=f"Vanilla Unicorn | Transakce #{transaction_id}"
+        )
+
+        ch = i.guild.get_channel(INCOME_CHANNEL)
+
+        warning = ""
+
+        try:
+
+            if ch:
+
+                msg = await ch.send(
+                    embed=em,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+
+                write(
+                    "UPDATE economy_transactions "
+                    "SET message_id=? WHERE id=?",
+                    (msg.id, transaction_id)
+                )
+
+            else:
+                warning = "\n⚠️ Kanál příjmů nenalezen."
+
+        except discord.HTTPException:
+
+            logging.exception("Evidence prijmu")
+
+            warning = "\n⚠️ Záznam nešlo odeslat do kanálu."
+
+        await respond(
+            i,
+            f"✅ Příjem úspěšně uložen.\n"
+            f"💰 Částka: {money(amount)}\n"
+            f"📋 Kategorie: {self.category}\n"
+            f"🧾 Transakce: #{transaction_id}"
+            + warning
+        )
+
+    async def on_error(self, i, error):
+
+        logging.error(
+            "Chyba evidence prijmu",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__
+            )
+        )
+
+        await respond(
+            i,
+            "❌ Nastala chyba. Zkontroluj evidenci a Railway logy."
+        )
+
+
+
+# ==========================================
+# VANILLA | EVIDENCE VYDAJU
+# ==========================================
+
+EXPENSE_CATEGORIES = [
+    "Zásobování",
+    "Reklama a propagace",
+    "Akce a tomboly",
+    "Provozní výdaje",
+    "Ostatní výdaje"
+]
+
+
+async def economy_expense(i):
+
+    if not economy_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení a pokladníci."
+        )
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+        return await respond(
+            i, "❌ Podnik není otevřený."
+        )
+
+    await i.response.send_message(
+        "💸 Vyber kategorii výdaje:",
+        view=ExpenseCategoryView(
+            i.user.id, session["id"]
+        ),
+        ephemeral=True
+    )
+
+
+class ExpenseCategoryView(SafeView):
+
+    def __init__(self, user_id, session_id):
+
+        super().__init__(timeout=300)
+
+        self.user_id = user_id
+        self.session_id = session_id
+
+    @discord.ui.select(
+        placeholder="Vyber kategorii výdaje...",
+        options=[
+            discord.SelectOption(label=x)
+            for x in EXPENSE_CATEGORIES
+        ]
+    )
+    async def select_category(self, i, select):
+
+        if (
+            not economy_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session or session["id"] != self.session_id:
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        await i.response.send_modal(
+            ExpenseModal(
+                select.values[0],
+                self.session_id
+            )
+        )
+
+
+class ExpenseModal(
+    discord.ui.Modal,
+    title="Vanilla | Přidat výdaj"
+):
+
+    amount = discord.ui.TextInput(
+        label="Částka v $",
+        placeholder="Například 80000",
+        max_length=20,
+        required=True
+    )
+
+    description = discord.ui.TextInput(
+        label="Důvod výdaje",
+        placeholder="Například nákup zásob na bar",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+        required=True
+    )
+
+    def __init__(self, category, session_id):
+
+        super().__init__()
+
+        self.category = category
+        self.session_id = session_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not economy_allowed(i):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        raw = self.amount.value.replace(" ", "").strip()
+
+        try:
+
+            amount = int(raw)
+
+            if amount <= 0 or amount > 1000000000000:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i, "❌ Zadej platnou kladnou částku."
+            )
+
+        description = self.description.value.strip()
+
+        if not description:
+            return await respond(
+                i, "❌ Musíš vyplnit důvod výdaje."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session or session["id"] != self.session_id:
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        now = int(time.time())
+
+        transaction_id = write(
+            """
+            INSERT INTO economy_transactions
+            (g,session_id,type,category,amount,
+            description,created_by,created_at)
+            VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (
+                i.guild.id,
+                self.session_id,
+                "expense",
+                self.category,
+                amount,
+                description,
+                i.user.id,
+                now
+            )
+        ).lastrowid
+
+        em = discord.Embed(
+            title="💸 VANILLA | NOVÝ VÝDAJ",
+            color=0xE74C3C
+        )
+
+        em.add_field(
+            name="📋 Kategorie",
+            value=self.category,
+            inline=True
+        )
+
+        em.add_field(
+            name="💰 Částka",
+            value=money(amount),
+            inline=True
+        )
+
+        em.add_field(
+            name="📝 Důvod výdaje",
+            value=description,
+            inline=False
+        )
+
+        em.add_field(
+            name="👤 Zaznamenal",
+            value=i.user.mention,
+            inline=True
+        )
+
+        em.add_field(
+            name="🕒 Datum",
+            value=f"<t:{now}:f>",
+            inline=True
+        )
+
+        em.add_field(
+            name="🦄 Provoz",
+            value=f"#{self.session_id}",
+            inline=True
+        )
+
+        em.set_footer(
+            text=f"Vanilla Unicorn | Transakce #{transaction_id}"
+        )
+
+        ch = i.guild.get_channel(EXPENSE_CHANNEL)
+
+        warning = ""
+
+        try:
+
+            if ch:
+
+                msg = await ch.send(
+                    embed=em,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+
+                write(
+                    "UPDATE economy_transactions "
+                    "SET message_id=? WHERE id=?",
+                    (msg.id, transaction_id)
+                )
+
+            else:
+
+                warning = "\n⚠️ Kanál výdajů nenalezen."
+
+        except discord.HTTPException:
+
+            logging.exception("Evidence vydaju")
+
+            warning = "\n⚠️ Záznam nešlo odeslat do kanálu."
+
+        await respond(
+            i,
+            f"✅ Výdaj úspěšně uložen.\n"
+            f"💸 Částka: {money(amount)}\n"
+            f"📋 Kategorie: {self.category}\n"
+            f"🧾 Transakce: #{transaction_id}"
+            + warning
+        )
+
+    async def on_error(self, i, error):
+
+        logging.error(
+            "Chyba evidence vydaju",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__
+            )
+        )
+
+        await respond(
+            i,
+            "❌ Nastala chyba. Zkontroluj evidenci a Railway logy."
+        )
+
+
+
+# ==========================================
+# VANILLA | EVIDENCE ZAKAZNIKU
+# ==========================================
+
+async def economy_customers(i):
+
+    if not economy_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení a pokladníci."
+        )
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+        return await respond(
+            i, "❌ Podnik není otevřený."
+        )
+
+    await i.response.send_modal(
+        CustomersModal(session["id"])
+    )
+
+
+class CustomersModal(
+    discord.ui.Modal,
+    title="Vanilla | Přidat zákazníky"
+):
+
+    amount = discord.ui.TextInput(
+        label="Počet nových zákazníků",
+        placeholder="Například 5",
+        max_length=6,
+        required=True
+    )
+
+    def __init__(self, session_id):
+
+        super().__init__()
+
+        self.session_id = session_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not economy_allowed(i):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        try:
+
+            amount = int(self.amount.value.strip())
+
+            if amount <= 0 or amount > 10000:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i,
+                "❌ Zadej platný počet zákazníků."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session or session["id"] != self.session_id:
+
+            return await respond(
+                i,
+                "❌ Tento provoz již není aktivní."
+            )
+
+        now = int(time.time())
+
+        with db:
+
+            db.execute(
+                """
+                INSERT INTO economy_customers
+                (g,session_id,amount,created_by,created_at)
+                VALUES(?,?,?,?,?)
+                """,
+                (
+                    i.guild.id,
+                    self.session_id,
+                    amount,
+                    i.user.id,
+                    now
+                )
+            )
+
+            db.execute(
+                """
+                UPDATE economy_sessions
+                SET customers=customers+?
+                WHERE id=? AND g=? AND status='open'
+                """,
+                (
+                    amount,
+                    self.session_id,
+                    i.guild.id
+                )
+            )
+
+        session = economy_session(i.guild.id)
+
+        total = session["customers"]
+
+        em = discord.Embed(
+            title="👥 VANILLA | EVIDENCE ZÁKAZNÍKŮ",
+            color=0x2ECC71
+        )
+
+        em.add_field(
+            name="➕ Noví zákazníci",
+            value=f"**{amount}**",
+            inline=True
+        )
+
+        em.add_field(
+            name="👥 Celková návštěvnost",
+            value=f"**{total}**",
+            inline=True
+        )
+
+        em.add_field(
+            name="👤 Zaznamenal",
+            value=i.user.mention,
+            inline=False
+        )
+
+        em.add_field(
+            name="🕒 Čas",
+            value=f"<t:{now}:f>",
+            inline=True
+        )
+
+        em.add_field(
+            name="🦄 Provoz",
+            value=f"#{self.session_id}",
+            inline=True
+        )
+
+        em.set_footer(
+            text="Vanilla Unicorn | Evidence návštěvnosti"
+        )
+
+        await i.followup.send(
+            embed=em,
+            ephemeral=True
+        )
+
+    async def on_error(self, i, error):
+
+        logging.error(
+            "Evidence zakazniku",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__
+            )
+        )
+
+        await respond(
+            i,
+            "❌ Nastala chyba. Zkontroluj evidenci a Railway logy."
+        )
+
+
+
+# ==========================================
+# VANILLA | VYPOCET EKONOMIKY
+# ==========================================
+
+def economy_totals(session, end=None):
+
+    g = session["g"]
+    sid = session["id"]
+    start = session["opened_at"]
+
+    if session["closed_at"] is not None:
+        end = session["closed_at"]
+    elif end is None:
+        end = int(time.time())
+
+    income = {}
+    expenses = {}
+
+    rows = db.execute(
+        """
+        SELECT type,category,SUM(amount) AS total
+        FROM economy_transactions
+        WHERE g=? AND session_id=? AND active=1
+        GROUP BY type,category
+        """,
+        (g, sid)
+    ).fetchall()
+
+    for row in rows:
+
+        if row["type"] == "income":
+            income[row["category"]] = row["total"]
+
+        elif row["type"] == "expense":
+            expenses[row["category"]] = row["total"]
+
+    workers = {}
+    active_workers = 0
+
+    def add_shift(u, name, shift_start, shift_end, rate):
+
+        overlap_start = max(start, shift_start)
+        overlap_end = min(end, shift_end)
+
+        seconds = max(
+            0, overlap_end - overlap_start
+        )
+
+        if seconds == 0:
+            return
+
+        amount = (
+            (overlap_end - shift_start) * rate // 3600
+            - (overlap_start - shift_start) * rate // 3600
+        )
+
+        if u not in workers:
+
+            workers[u] = {
+                "name": name,
+                "seconds": 0,
+                "amount": 0
+            }
+
+        workers[u]["seconds"] += seconds
+        workers[u]["amount"] += amount
+
+    # Ukoncene smeny
+
+    shifts = db.execute(
+        """
+        SELECT * FROM economy_shifts
+        WHERE g=? AND started_at<? AND ended_at>?
+        """,
+        (g, end, start)
+    ).fetchall()
+
+    for shift in shifts:
+
+        add_shift(
+            shift["u"],
+            shift["name"],
+            shift["started_at"],
+            shift["ended_at"],
+            shift["rate"]
+        )
+
+    # Prave probihajici smeny
+
+    active = db.execute(
+        """
+        SELECT * FROM employees
+        WHERE g=? AND started IS NOT NULL
+        AND started<?
+        """,
+        (g, end)
+    ).fetchall()
+
+    for shift in active:
+
+        if not shift["rate"]:
+            continue
+
+        add_shift(
+            shift["u"],
+            shift["name"],
+            shift["started"],
+            end,
+            shift["rate"]
+        )
+
+        active_workers += 1
+
+    total_income = sum(income.values())
+    operating_expenses = sum(expenses.values())
+
+    total_wages = sum(
+        worker["amount"]
+        for worker in workers.values()
+    )
+
+    total_expenses = (
+        operating_expenses + total_wages
+    )
+
+    profit = total_income - total_expenses
+
+    return {
+        "income": income,
+        "expenses": expenses,
+        "total_income": total_income,
+        "operating_expenses": operating_expenses,
+        "total_wages": total_wages,
+        "total_expenses": total_expenses,
+        "profit": profit,
+        "customers": session["customers"],
+        "employee_count": len(workers),
+        "active_workers": active_workers,
+        "workers": workers,
+        "opened_at": start,
+        "calculated_at": end
+    }
+
+
+# ==========================================
+# VANILLA | AKTUALNI STAV PODNIKU
+# ==========================================
+
+def economy_status_embed(session):
+
+    data = economy_totals(session)
+
+    profit = data["profit"]
+
+    em = discord.Embed(
+        title="💰 VANILLA | AKTUÁLNÍ EKONOMIKA",
+        description=(
+            "🟢 **PODNIK OTEVŘEN**\n"
+            f"📋 Provoz #{session['id']}\n"
+            f"🕒 Otevřeno: <t:{session['opened_at']}:f>"
+        ),
+        color=0x2ECC71 if profit >= 0 else 0xE74C3C
+    )
+
+    income_lines = [
+        f"{category}: **{money(data['income'].get(category, 0))}**"
+        for category in INCOME_CATEGORIES
+    ]
+
+    em.add_field(
+        name="💵 PŘÍJMY",
+        value="\n".join(income_lines),
+        inline=False
+    )
+
+    expense_lines = [
+        f"{category}: **{money(data['expenses'].get(category, 0))}**"
+        for category in EXPENSE_CATEGORIES
+    ]
+
+    expense_lines.append(
+        f"Mzdy personálu: **{money(data['total_wages'])}**"
+    )
+
+    em.add_field(
+        name="💸 VÝDAJE",
+        value="\n".join(expense_lines),
+        inline=False
+    )
+
+    em.add_field(
+        name="💵 Celkový obrat",
+        value=money(data["total_income"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💸 Celkové výdaje",
+        value=money(data["total_expenses"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📈 Čistý zisk" if profit >= 0 else "📉 Ztráta",
+        value=money(profit),
+        inline=True
+    )
+
+    em.add_field(
+        name="👥 Zákazníci",
+        value=str(data["customers"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="👔 Zaměstnanci za večer",
+        value=str(data["employee_count"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="🟢 Právě pracuje",
+        value=str(data["active_workers"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="⏱️ Doba otevření",
+        value=duration(
+            max(
+                0,
+                data["calculated_at"] - data["opened_at"]
+            )
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Economy System"
+    )
+
+    return em
+
+
+async def economy_status(i):
+
+    if not economy_allowed(i):
+
+        return await respond(
+            i, "❌ Pouze vedení a pokladníci."
+        )
+
+    await defer(i)
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+
+        return await respond(
+            i, "🔴 Podnik momentálně není otevřený."
+        )
+
+    await i.followup.send(
+        embed=economy_status_embed(session),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | HISTORIE TRANSAKCI
+# ==========================================
+
+async def economy_history(i):
+
+    if not strikes_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    await defer(i)
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+        return await respond(
+            i, "❌ Podnik není otevřený."
+        )
+
+    rows = db.execute(
+        """
+        SELECT * FROM economy_transactions
+        WHERE g=? AND session_id=?
+        ORDER BY id DESC
+        """,
+        (i.guild.id, session["id"])
+    ).fetchall()
+
+    if not rows:
+        return await respond(
+            i, "📋 Zatím nejsou žádné transakce."
+        )
+
+    await i.followup.send(
+        embed=economy_history_embed(
+            rows, session["id"], 0
+        ),
+        view=EconomyHistoryView(
+            i.user.id, session["id"], 0
+        ),
+        ephemeral=True
+    )
+
+
+def economy_history_embed(rows, session_id, page):
+
+    pages = max(1, (len(rows) + 4) // 5)
+
+    em = discord.Embed(
+        title="📋 VANILLA | HISTORIE TRANSAKCÍ",
+        description=(
+            f"🦄 Provoz #{session_id}\n"
+            f"📊 Celkem transakcí: {len(rows)}\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=COLOR
+    )
+
+    for row in rows[page * 5:page * 5 + 5]:
+
+        emoji = (
+            "💵" if row["type"] == "income"
+            else "💸"
+        )
+
+        status = (
+            "🟢 Platná" if row["active"]
+            else "🔴 Stornovaná"
+        )
+
+        value = (
+            f"💰 Částka: **{money(row['amount'])}**\n"
+            f"📝 Popis: {(row['description'] or 'Bez popisu')[:200]}\n"
+            f"👤 Zaznamenal: <@{row['created_by']}>\n"
+            f"🕒 Datum: <t:{row['created_at']}:f>\n"
+            f"📌 Stav: {status}"
+        )
+
+        if not row["active"]:
+
+            value += (
+                f"\n👑 Stornoval: <@{row['removed_by']}>"
+                f"\n📝 Důvod: {(row['remove_reason'] or '')[:200]}"
+            )
+
+        em.add_field(
+            name=(
+                f"{emoji} #{row['id']} | "
+                f"{row['category']}"
+            ),
+            value=value,
+            inline=False
+        )
+
+    if not rows:
+        em.description += "\nŽádné transakce."
+
+    em.set_footer(
+        text=(
+            f"Vanilla Unicorn | "
+            f"Strana {page + 1}/{pages}"
+        )
+    )
+
+    return em
+
+
+class EconomyHistoryView(SafeView):
+
+    def __init__(self, user_id, session_id, page):
+
+        super().__init__(timeout=300)
+
+        self.user_id = user_id
+        self.session_id = session_id
+        self.page = page
+
+    async def change_page(self, i, change):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        rows = db.execute(
+            """
+            SELECT * FROM economy_transactions
+            WHERE g=? AND session_id=?
+            ORDER BY id DESC
+            """,
+            (i.guild.id, self.session_id)
+        ).fetchall()
+
+        last_page = max(
+            0, (len(rows) - 1) // 5
+        )
+
+        self.page = max(
+            0,
+            min(last_page, self.page + change)
+        )
+
+        await i.response.edit_message(
+            embed=economy_history_embed(
+                rows,
+                self.session_id,
+                self.page
+            ),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="PŘEDCHOZÍ",
+        emoji="⬅️",
+        style=discord.ButtonStyle.secondary,
+        row=0
+    )
+    async def previous(self, i, b):
+        await self.change_page(i, -1)
+
+    @discord.ui.button(
+        label="DALŠÍ",
+        emoji="➡️",
+        style=discord.ButtonStyle.secondary,
+        row=0
+    )
+    async def next_page(self, i, b):
+        await self.change_page(i, 1)
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT",
+        emoji="🔄",
+        style=discord.ButtonStyle.primary,
+        row=1
+    )
+    async def refresh_history(self, i, b):
+        await self.change_page(i, 0)
+
+    @discord.ui.button(
+        label="STORNOVAT TRANSAKCI",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        row=1
+    )
+    async def remove_transaction(self, i, b):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if (
+            not session
+            or session["id"] != self.session_id
+        ):
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        await i.response.send_modal(
+            EconomyRemoveModal(self.session_id)
+        )
+
+
+# ==========================================
+# VANILLA | STORNO TRANSAKCE
+# ==========================================
+
+class EconomyRemoveModal(
+    discord.ui.Modal,
+    title="Vanilla | Storno transakce"
+):
+
+    transaction_id = discord.ui.TextInput(
+        label="ID transakce",
+        placeholder="Například 15",
+        max_length=19,
+        required=True
+    )
+
+    reason = discord.ui.TextInput(
+        label="Důvod stornování",
+        placeholder="Například špatně zadaná částka",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+        required=True
+    )
+
+    def __init__(self, session_id):
+
+        super().__init__()
+
+        self.session_id = session_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        try:
+
+            tid = int(
+                self.transaction_id.value.strip()
+            )
+
+            if tid <= 0 or tid > 9223372036854775807:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i, "❌ Neplatné ID transakce."
+            )
+
+        reason = self.reason.value.strip()
+
+        if not reason:
+            return await respond(
+                i, "❌ Vyplň důvod stornování."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if (
+            not session
+            or session["id"] != self.session_id
+        ):
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        row = one(
+            """
+            SELECT * FROM economy_transactions
+            WHERE id=? AND g=? AND session_id=?
+            """,
+            (
+                tid,
+                i.guild.id,
+                self.session_id
+            )
+        )
+
+        if not row:
+            return await respond(
+                i, "❌ Transakce nebyla nalezena."
+            )
+
+        if not row["active"]:
+            return await respond(
+                i, "❌ Transakce již byla stornována."
+            )
+
+        now = int(time.time())
+
+        result = write(
+            """
+            UPDATE economy_transactions
+            SET active=0,
+                removed_by=?,
+                removed_at=?,
+                remove_reason=?
+            WHERE id=? AND g=?
+            AND session_id=? AND active=1
+            """,
+            (
+                i.user.id,
+                now,
+                reason,
+                tid,
+                i.guild.id,
+                self.session_id
+            )
+        )
+
+        if result.rowcount != 1:
+            return await respond(
+                i, "❌ Transakce již byla změněna."
+            )
+
+        em = discord.Embed(
+            title="❌ VANILLA | STORNOVANÁ TRANSAKCE",
+            color=0xE74C3C
+        )
+
+        fields = [
+            ("🧾 Transakce", f"#{tid}"),
+            ("🦄 Provoz", f"#{self.session_id}"),
+            (
+                "📋 Typ",
+                "Příjem" if row["type"] == "income"
+                else "Výdaj"
+            ),
+            ("📋 Kategorie", row["category"]),
+            ("💰 Částka", money(row["amount"])),
+            ("📝 Původní popis", row["description"] or "Bez popisu"),
+            ("👤 Původně zaznamenal", f"<@{row['created_by']}>"),
+            ("🕒 Původní datum", f"<t:{row['created_at']}:f>"),
+            ("👑 Stornoval", i.user.mention),
+            ("📝 Důvod", reason),
+            ("🕒 Datum storna", f"<t:{now}:f>"),
+            ("📌 Stav", "🔴 STORNOVÁNO")
+        ]
+
+        for name, value in fields:
+
+            em.add_field(
+                name=name,
+                value=value,
+                inline=False
+            )
+
+        em.set_footer(
+            text=f"Vanilla Unicorn | Transakce #{tid}"
+        )
+
+        channel_id = (
+            INCOME_CHANNEL
+            if row["type"] == "income"
+            else EXPENSE_CHANNEL
+        )
+
+        ch = i.guild.get_channel(channel_id)
+
+        warning = ""
+
+        if ch:
+
+            try:
+
+                if row["message_id"]:
+
+                    try:
+
+                        msg = await ch.fetch_message(
+                            row["message_id"]
+                        )
+
+                        await msg.edit(embed=em)
+
+                    except discord.NotFound:
+
+                        await ch.send(
+                            embed=em,
+                            allowed_mentions=discord.AllowedMentions.none()
+                        )
+
+                else:
+
+                    await ch.send(
+                        embed=em,
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+
+            except discord.HTTPException:
+
+                logging.exception(
+                    "Storno transakce"
+                )
+
+                warning = (
+                    "\n⚠️ Zprávu v evidenci nešlo upravit."
+                )
+
+        else:
+
+            warning = (
+                "\n⚠️ Kanál evidence nebyl nalezen."
+            )
+
+        await respond(
+            i,
+            f"✅ Transakce #{tid} byla stornována.\n"
+            f"💰 Částka: {money(row['amount'])}\n"
+            f"📝 Důvod: {reason}\n"
+            "📊 Částka již není započítána do ekonomiky."
+            + warning
+        )
+
+    async def on_error(self, i, error):
+
+        logging.error(
+            "Chyba storna transakce",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__
+            )
+        )
+
+        await respond(
+            i,
+            "❌ Nastala chyba. Zkontroluj evidenci a Railway logy."
+        )
+
+
+
+# ==========================================
+# VANILLA | VECERNI UZAVERKY
+# ==========================================
+
+def economy_closing_embed(session, data, closed_at, closed_by):
+
+    profit = data["profit"]
+
+    em = discord.Embed(
+        title="🧾 VANILLA | VEČERNÍ UZÁVĚRKA",
+        description=(
+            "🔴 **PODNIK UZAVŘEN**\n"
+            f"📋 Provoz #{session['id']}\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=0x2ECC71 if profit >= 0 else 0xE74C3C
+    )
+
+    em.add_field(
+        name="🟢 Otevřeno",
+        value=f"<t:{session['opened_at']}:f>",
+        inline=True
+    )
+
+    em.add_field(
+        name="🔴 Uzavřeno",
+        value=f"<t:{closed_at}:f>",
+        inline=True
+    )
+
+    em.add_field(
+        name="⏱️ Doba provozu",
+        value=duration(
+            max(0, closed_at - session["opened_at"])
+        ),
+        inline=False
+    )
+
+    income_lines = [
+        f"{category}: **{money(data['income'].get(category, 0))}**"
+        for category in INCOME_CATEGORIES
+    ]
+
+    em.add_field(
+        name="💵 PŘÍJMY",
+        value="\n".join(income_lines),
+        inline=False
+    )
+
+    expense_lines = [
+        f"{category}: **{money(data['expenses'].get(category, 0))}**"
+        for category in EXPENSE_CATEGORIES
+    ]
+
+    expense_lines.append(
+        f"Mzdy personálu: **{money(data['total_wages'])}**"
+    )
+
+    em.add_field(
+        name="💸 VÝDAJE",
+        value="\n".join(expense_lines),
+        inline=False
+    )
+
+    em.add_field(
+        name="💰 Celkový obrat",
+        value=f"**{money(data['total_income'])}**",
+        inline=True
+    )
+
+    em.add_field(
+        name="💸 Celkové výdaje",
+        value=f"**{money(data['total_expenses'])}**",
+        inline=True
+    )
+
+    em.add_field(
+        name="📈 ČISTÝ ZISK" if profit >= 0 else "📉 ZTRÁTA",
+        value=f"**{money(profit)}**",
+        inline=False
+    )
+
+    em.add_field(
+        name="👥 Zákazníci",
+        value=str(data["customers"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="👔 Zaměstnanci",
+        value=str(data["employee_count"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💵 Náklady na mzdy",
+        value=money(data["total_wages"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="👑 Uzavřel",
+        value=f"<@{closed_by}>",
+        inline=False
+    )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Uzávěrka #{session['id']}"
+    )
+
+    return em
+
+
+# ==========================================
+# VANILLA | POTVRZENI UZAVERKY
+# ==========================================
+
+async def economy_close(i):
+
+    if not strikes_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    session = economy_session(i.guild.id)
+
+    if not session:
+        return await respond(
+            i, "❌ Podnik již není otevřený."
+        )
+
+    data = economy_totals(session)
+
+    em = discord.Embed(
+        title="⚠️ VANILLA | UZAVŘÍT PODNIK",
+        description=(
+            "Opravdu chceš uzavřít dnešní provoz?\n\n"
+            "Po potvrzení již nebude možné "
+            "přidávat ani stornovat transakce "
+            "tohoto provozu."
+        ),
+        color=0xF1C40F
+    )
+
+    em.add_field(
+        name="📋 Provoz",
+        value=f"#{session['id']}",
+        inline=False
+    )
+
+    em.add_field(
+        name="💵 Obrat",
+        value=money(data["total_income"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💸 Výdaje",
+        value=money(data["total_expenses"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📊 Aktuální zisk / ztráta",
+        value=money(data["profit"]),
+        inline=False
+    )
+
+    em.add_field(
+        name="🟢 Aktivní směny",
+        value=str(data["active_workers"]),
+        inline=False
+    )
+
+    em.add_field(
+        name="ℹ️ Informace",
+        value=(
+            "Výsledky budou přepočítány při potvrzení. "
+            "Aktivní směny se neukončí a jejich mzdy "
+            "se započítají pouze do času uzavření podniku."
+        ),
+        inline=False
+    )
+
+    await i.response.send_message(
+        embed=em,
+        view=EconomyCloseView(
+            i.user.id,
+            session["id"]
+        ),
+        ephemeral=True
+    )
+
+
+class EconomyCloseView(SafeView):
+
+    def __init__(self, user_id, session_id):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+        self.session_id = session_id
+
+    @discord.ui.button(
+        label="POTVRDIT UZAVŘENÍ",
+        emoji="🔴",
+        style=discord.ButtonStyle.danger
+    )
+    async def confirm(self, i, b):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        await defer(i)
+
+        g = i.guild
+
+        ch = g.get_channel(CLOSING_CHANNEL)
+
+        if not ch:
+            return await respond(
+                i, "❌ Kanál večerních uzávěrek nebyl nalezen."
+            )
+
+        session = economy_session(g.id)
+
+        if (
+            not session
+            or session["id"] != self.session_id
+        ):
+            return await respond(
+                i, "❌ Tento provoz již není aktivní."
+            )
+
+        now = int(time.time())
+
+        data = economy_totals(session, now)
+
+        em = economy_closing_embed(
+            session,
+            data,
+            now,
+            i.user.id
+        )
+
+        with db:
+
+            result = db.execute(
+                """
+                UPDATE economy_sessions
+                SET status='closed',
+                    closed_at=?,
+                    closed_by=?,
+                    total_income=?,
+                    total_expenses=?,
+                    total_wages=?,
+                    profit=?,
+                    employee_count=?
+                WHERE id=? AND g=?
+                AND status='open'
+                """,
+                (
+                    now,
+                    i.user.id,
+                    data["total_income"],
+                    data["total_expenses"],
+                    data["total_wages"],
+                    data["profit"],
+                    data["employee_count"],
+                    self.session_id,
+                    g.id
+                )
+            )
+
+        if result.rowcount != 1:
+            return await respond(
+                i, "❌ Provoz již byl uzavřen."
+            )
+
+        warning = ""
+
+        try:
+
+            await ch.send(
+                embed=em,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Odeslani vecerni uzaverky"
+            )
+
+            warning = (
+                "\n⚠️ Uzávěrka je uložená v databázi, "
+                "ale zprávu nešlo odeslat do kanálu."
+            )
+
+        try:
+
+            await i.message.edit(
+                content="🔴 Podnik byl úspěšně uzavřen.",
+                embed=em,
+                view=None
+            )
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Aktualizace potvrzeni uzaverky"
+            )
+
+        self.stop()
+
+        await respond(
+            i,
+            "✅ Večerní uzávěrka byla uložena.\n"
+            f"📋 Provoz: #{self.session_id}\n"
+            f"💵 Obrat: {money(data['total_income'])}\n"
+            f"💸 Výdaje: {money(data['total_expenses'])}\n"
+            f"📊 Zisk / ztráta: {money(data['profit'])}"
+            + warning
+        )
+
+    @discord.ui.button(
+        label="ZRUŠIT",
+        emoji="❌",
+        style=discord.ButtonStyle.secondary
+    )
+    async def cancel(self, i, b):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.user_id
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        await i.response.edit_message(
+            content="❌ Uzavření podniku bylo zrušeno.",
+            embed=None,
+            view=None
+        )
+
+        self.stop()
+
+
+
+# ==========================================
+# VANILLA | TYDENNI STATISTIKY
+# ==========================================
+
+from datetime import timedelta
+
+
+def economy_week_bounds(offset=0):
+
+    tz = ZoneInfo("Europe/Prague")
+
+    now = datetime.now(tz)
+
+    start = (
+        now - timedelta(
+            days=now.weekday() + offset * 7
+        )
+    ).replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0
+    )
+
+    end = start + timedelta(days=7)
+
+    return start, end
+
+
+def economy_period_rows(guild_id, start, end):
+
+    return db.execute(
+        """
+        SELECT *
+        FROM economy_sessions
+        WHERE g=?
+        AND status='closed'
+        AND closed_at>=?
+        AND closed_at<?
+        ORDER BY closed_at ASC
+        """,
+        (
+            guild_id,
+            int(start.timestamp()),
+            int(end.timestamp())
+        )
+    ).fetchall()
+
+
+def economy_period_totals(rows):
+
+    income = sum(
+        r["total_income"] or 0
+        for r in rows
+    )
+
+    expenses = sum(
+        r["total_expenses"] or 0
+        for r in rows
+    )
+
+    wages = sum(
+        r["total_wages"] or 0
+        for r in rows
+    )
+
+    customers = sum(
+        r["customers"] or 0
+        for r in rows
+    )
+
+    profit = income - expenses
+
+    count = len(rows)
+
+    return {
+        "income": income,
+        "expenses": expenses,
+        "wages": wages,
+        "customers": customers,
+        "profit": profit,
+        "count": count,
+        "average": income // count if count else 0,
+        "margin": profit / income * 100 if income else 0
+    }
+
+
+def economy_weekly_embed(guild_id, offset=0):
+
+    start, end = economy_week_bounds(offset)
+
+    rows = economy_period_rows(
+        guild_id,
+        start,
+        end
+    )
+
+    data = economy_period_totals(rows)
+
+    last_day = end - timedelta(days=1)
+
+    em = discord.Embed(
+        title="📈 VANILLA | TÝDENNÍ STATISTIKY",
+        description=(
+            f"📅 **{start:%d.%m.%Y} – "
+            f"{last_day:%d.%m.%Y}**\n"
+            f"📋 Kalendářní týden: "
+            f"{start.isocalendar().week}\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=(
+            0x2ECC71
+            if data["profit"] >= 0
+            else 0xE74C3C
+        )
+    )
+
+    em.add_field(
+        name="💰 Celkový obrat",
+        value=money(data["income"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💸 Celkové výdaje",
+        value=money(data["expenses"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💵 Mzdy zaměstnanců",
+        value=money(data["wages"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📈 ČISTÝ ZISK"
+        if data["profit"] >= 0
+        else "📉 ZTRÁTA",
+        value=(
+            f"**{money(data['profit'])}**\n"
+            f"Marže: {data['margin']:.1f} %"
+            if data["income"]
+            else f"**{money(data['profit'])}**\nMarže: —"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="🟢 Počet provozů",
+        value=str(data["count"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="👥 Zákazníci",
+        value=str(data["customers"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📊 Průměrný obrat",
+        value=money(data["average"]),
+        inline=True
+    )
+
+    if rows:
+
+        best = max(
+            rows,
+            key=lambda r: r["profit"]
+        )
+
+        em.add_field(
+            name="🏆 Nejziskovější večer",
+            value=(
+                f"📋 Provoz #{best['id']}\n"
+                f"📅 <t:{best['closed_at']}:d>\n"
+                f"💰 Zisk: {money(best['profit'])}"
+            ),
+            inline=False
+        )
+
+    days = [
+        "Pondělí",
+        "Úterý",
+        "Středa",
+        "Čtvrtek",
+        "Pátek",
+        "Sobota",
+        "Neděle"
+    ]
+
+    tz = ZoneInfo("Europe/Prague")
+
+    daily = []
+
+    for index, day in enumerate(days):
+
+        date = (
+            start + timedelta(days=index)
+        ).date()
+
+        day_rows = [
+            r for r in rows
+            if datetime.fromtimestamp(
+                r["closed_at"], tz
+            ).date() == date
+        ]
+
+        if not day_rows:
+
+            daily.append(
+                f"⚪ {day} — Bez uzávěrky"
+            )
+
+            continue
+
+        day_data = economy_period_totals(
+            day_rows
+        )
+
+        emoji = (
+            "🟢"
+            if day_data["profit"] >= 0
+            else "🔴"
+        )
+
+        daily.append(
+            f"{emoji} **{day}**\n"
+            f"Obrat: {money(day_data['income'])} | "
+            f"Zisk: {money(day_data['profit'])}"
+        )
+
+    em.add_field(
+        name="📅 PŘEHLED JEDNOTLIVÝCH DNŮ",
+        value="\n".join(daily),
+        inline=False
+    )
+
+    if not rows:
+
+        em.add_field(
+            name="ℹ️ Informace",
+            value="Za tento týden nejsou uložené uzávěrky.",
+            inline=False
+        )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Weekly Statistics"
+    )
+
+    return em
+
+
+# ==========================================
+# VANILLA | TYDENNI STATISTIKY PANEL
+# ==========================================
+
+class EconomyWeeklyView(SafeView):
+
+    def __init__(self):
+
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="AKTUÁLNÍ TÝDEN",
+        emoji="📈",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:economy:weekly:current"
+    )
+    async def current(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.send_message(
+            embed=economy_weekly_embed(
+                i.guild.id, 0
+            ),
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="MINULÝ TÝDEN",
+        emoji="📅",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:economy:weekly:previous"
+    )
+    async def previous(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.send_message(
+            embed=economy_weekly_embed(
+                i.guild.id, 1
+            ),
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT",
+        emoji="🔄",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:economy:weekly:refresh"
+    )
+    async def update(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.edit_message(
+            embed=economy_weekly_embed(
+                i.guild.id
+            ),
+            view=EconomyWeeklyView()
+        )
+
+
+# ==========================================
+# VANILLA | NASTAVENI TYDENNIHO PANELU
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_tydenni_statistiky",
+    description="Nastaví týdenní statistiky Vanilla"
+)
+async def nastavit_tydenni_statistiky(
+    i: discord.Interaction
+):
+
+    if not strikes_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    await defer(i)
+
+    ch = i.guild.get_channel(
+        WEEKLY_STATS_CHANNEL
+    )
+
+    if not ch:
+        return await respond(
+            i, "❌ Kanál statistik nebyl nalezen."
+        )
+
+    em = economy_weekly_embed(
+        i.guild.id
+    )
+
+    async for msg in ch.history(limit=100):
+
+        if msg.author.id != bot.user.id:
+            continue
+
+        if any(
+            getattr(item, "custom_id", None)
+            == "vm:economy:weekly:current"
+            for row in msg.components
+            for item in row.children
+        ):
+
+            await msg.edit(
+                embed=em,
+                view=EconomyWeeklyView()
+            )
+
+            return await respond(
+                i,
+                f"✅ Statistiky aktualizovány v {ch.mention}"
+            )
+
+    await ch.send(
+        embed=em,
+        view=EconomyWeeklyView()
+    )
+
+    await respond(
+        i,
+        f"✅ Týdenní statistiky vytvořeny v {ch.mention}"
+    )
+
+
+
+# ==========================================
+# VANILLA | MESICNI STATISTIKY
+# ==========================================
+
+def economy_month_bounds(offset=0):
+
+    tz = ZoneInfo("Europe/Prague")
+    now = datetime.now(tz)
+
+    index = now.year * 12 + now.month - 1 - offset
+
+    year, month = divmod(index, 12)
+
+    start = datetime(
+        year,
+        month + 1,
+        1,
+        tzinfo=tz
+    )
+
+    next_year, next_month = divmod(
+        index + 1, 12
+    )
+
+    end = datetime(
+        next_year,
+        next_month + 1,
+        1,
+        tzinfo=tz
+    )
+
+    return start, end
+
+
+def economy_monthly_embed(guild_id, offset=0):
+
+    start, end = economy_month_bounds(offset)
+
+    rows = economy_period_rows(
+        guild_id,
+        start,
+        end
+    )
+
+    data = economy_period_totals(rows)
+
+    months = [
+        "Leden",
+        "Únor",
+        "Březen",
+        "Duben",
+        "Květen",
+        "Červen",
+        "Červenec",
+        "Srpen",
+        "Září",
+        "Říjen",
+        "Listopad",
+        "Prosinec"
+    ]
+
+    em = discord.Embed(
+        title="📅 VANILLA | MĚSÍČNÍ STATISTIKY",
+        description=(
+            f"📅 **{months[start.month - 1]} "
+            f"{start.year}**\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=(
+            0x2ECC71
+            if data["profit"] >= 0
+            else 0xE74C3C
+        )
+    )
+
+    em.add_field(
+        name="💰 Celkový obrat",
+        value=money(data["income"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💸 Celkové výdaje",
+        value=money(data["expenses"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="💵 Mzdy zaměstnanců",
+        value=money(data["wages"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📦 Provozní výdaje",
+        value=money(
+            data["expenses"] - data["wages"]
+        ),
+        inline=True
+    )
+
+    em.add_field(
+        name="📈 ČISTÝ ZISK"
+        if data["profit"] >= 0
+        else "📉 ZTRÁTA",
+        value=(
+            f"**{money(data['profit'])}**\n"
+            f"Marže: {data['margin']:.1f} %"
+            if data["income"]
+            else f"**{money(data['profit'])}**\nMarže: —"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="🟢 Počet otevření",
+        value=str(data["count"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="👥 Celkem zákazníků",
+        value=str(data["customers"]),
+        inline=True
+    )
+
+    em.add_field(
+        name="📊 Průměrný obrat",
+        value=money(data["average"]),
+        inline=True
+    )
+
+    if rows:
+
+        best = max(
+            rows,
+            key=lambda r: r["profit"]
+        )
+
+        em.add_field(
+            name="🏆 Nejziskovější večer",
+            value=(
+                f"📋 Provoz #{best['id']}\n"
+                f"📅 <t:{best['closed_at']}:d>\n"
+                f"💰 Zisk: {money(best['profit'])}"
+            ),
+            inline=False
+        )
+
+    # ======================================
+    # ROZDELENI MESICE
+    # ======================================
+
+    tz = ZoneInfo("Europe/Prague")
+
+    current = start
+
+    periods = []
+
+    while current < end:
+
+        next_period = min(
+            current + timedelta(days=7),
+            end
+        )
+
+        period_rows = [
+            r for r in rows
+            if current.timestamp()
+            <= r["closed_at"]
+            < next_period.timestamp()
+        ]
+
+        period_data = economy_period_totals(
+            period_rows
+        )
+
+        last_day = next_period - timedelta(days=1)
+
+        label = (
+            f"{current:%d.%m.} – "
+            f"{last_day:%d.%m.}"
+        )
+
+        if period_rows:
+
+            emoji = (
+                "🟢"
+                if period_data["profit"] >= 0
+                else "🔴"
+            )
+
+            periods.append(
+                f"{emoji} **{label}**\n"
+                f"Obrat: {money(period_data['income'])}\n"
+                f"Zisk: {money(period_data['profit'])}\n"
+                f"Zákazníci: {period_data['customers']}"
+            )
+
+        else:
+
+            periods.append(
+                f"⚪ **{label}** — Bez uzávěrky"
+            )
+
+        current = next_period
+
+    em.add_field(
+        name="📊 PŘEHLED MĚSÍCE",
+        value="\n\n".join(periods),
+        inline=False
+    )
+
+    if not rows:
+
+        em.add_field(
+            name="ℹ️ Informace",
+            value="Za tento měsíc nejsou uložené uzávěrky.",
+            inline=False
+        )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Monthly Statistics"
+    )
+
+    return em
+
+
+# ==========================================
+# VANILLA | MESICNI STATISTIKY PANEL
+# ==========================================
+
+class EconomyMonthlyView(SafeView):
+
+    def __init__(self):
+
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="AKTUÁLNÍ MĚSÍC",
+        emoji="📅",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:economy:monthly:current"
+    )
+    async def current(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.send_message(
+            embed=economy_monthly_embed(
+                i.guild.id, 0
+            ),
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="MINULÝ MĚSÍC",
+        emoji="📊",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:economy:monthly:previous"
+    )
+    async def previous(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.send_message(
+            embed=economy_monthly_embed(
+                i.guild.id, 1
+            ),
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT",
+        emoji="🔄",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:economy:monthly:refresh"
+    )
+    async def update(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        await i.response.edit_message(
+            embed=economy_monthly_embed(
+                i.guild.id
+            ),
+            view=EconomyMonthlyView()
+        )
+
+
+# ==========================================
+# VANILLA | NASTAVENI MESICNIHO PANELU
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_mesicni_statistiky",
+    description="Nastaví měsíční statistiky Vanilla"
+)
+async def nastavit_mesicni_statistiky(
+    i: discord.Interaction
+):
+
+    if not strikes_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    await defer(i)
+
+    ch = i.guild.get_channel(
+        MONTHLY_STATS_CHANNEL
+    )
+
+    if not ch:
+        return await respond(
+            i, "❌ Kanál statistik nebyl nalezen."
+        )
+
+    em = economy_monthly_embed(
+        i.guild.id
+    )
+
+    async for msg in ch.history(limit=100):
+
+        if msg.author.id != bot.user.id:
+            continue
+
+        if any(
+            getattr(item, "custom_id", None)
+            == "vm:economy:monthly:current"
+            for row in msg.components
+            for item in row.children
+        ):
+
+            await msg.edit(
+                embed=em,
+                view=EconomyMonthlyView()
+            )
+
+            return await respond(
+                i,
+                f"✅ Statistiky aktualizovány v {ch.mention}"
+            )
+
+    await ch.send(
+        embed=em,
+        view=EconomyMonthlyView()
+    )
+
+    await respond(
+        i,
+        f"✅ Měsíční statistiky vytvořeny v {ch.mention}"
+    )
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKA AKTUALIZACE EKONOMIKY
+# ==========================================
+
+economy_message_cache = {}
+
+
+async def economy_find_panel(ch, custom_id):
+
+    cached_id = economy_message_cache.get(ch.id)
+
+    if cached_id:
+
+        try:
+
+            msg = await ch.fetch_message(cached_id)
+
+            if (
+                msg.author.id == bot.user.id
+                and any(
+                    getattr(item, "custom_id", None)
+                    == custom_id
+                    for row in msg.components
+                    for item in row.children
+                )
+            ):
+                return msg
+
+            economy_message_cache.pop(ch.id, None)
+
+        except discord.NotFound:
+
+            economy_message_cache.pop(ch.id, None)
+
+    async for msg in ch.history(limit=100):
+
+        if msg.author.id != bot.user.id:
+            continue
+
+        if any(
+            getattr(item, "custom_id", None)
+            == custom_id
+            for row in msg.components
+            for item in row.children
+        ):
+
+            economy_message_cache[ch.id] = msg.id
+
+            return msg
+
+    return None
+
+
+# ==========================================
+# VANILLA | HLAVNI EKONOMICKY PANEL
+# ==========================================
+
+def economy_panel_embed(guild_id):
+
+    session = economy_session(guild_id)
+
+    if session:
+
+        return economy_status_embed(session)
+
+    em = discord.Embed(
+        title="💰 VANILLA | EKONOMIKA PODNIKU",
+        description=(
+            "🔴 **PODNIK UZAVŘEN**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Momentálně neprobíhá žádný provoz.\n\n"
+            "Pro zahájení nového večera "
+            "použij tlačítko OTEVŘÍT PODNIK."
+        ),
+        color=0xE74C3C
+    )
+
+    last = one(
+        """
+        SELECT * FROM economy_sessions
+        WHERE g=? AND status='closed'
+        ORDER BY closed_at DESC, id DESC
+        LIMIT 1
+        """,
+        (guild_id,)
+    )
+
+    if last:
+
+        em.add_field(
+            name="📋 Poslední provoz",
+            value=f"#{last['id']}",
+            inline=True
+        )
+
+        em.add_field(
+            name="📅 Poslední uzávěrka",
+            value=f"<t:{last['closed_at']}:f>",
+            inline=True
+        )
+
+        em.add_field(
+            name="💰 Poslední obrat",
+            value=money(last["total_income"]),
+            inline=True
+        )
+
+        em.add_field(
+            name="💸 Poslední výdaje",
+            value=money(last["total_expenses"]),
+            inline=True
+        )
+
+        em.add_field(
+            name="📈 Poslední zisk",
+            value=money(last["profit"]),
+            inline=True
+        )
+
+        em.add_field(
+            name="👥 Poslední návštěvnost",
+            value=str(last["customers"]),
+            inline=True
+        )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Economy System"
+    )
+
+    return em
+
+
+# ==========================================
+# VANILLA | AKTUALIZACE ZPRAVY
+# ==========================================
+
+async def economy_refresh_panel(
+    guild,
+    channel_id,
+    custom_id,
+    embed
+):
+
+    ch = guild.get_channel(channel_id)
+
+    if not ch:
+        return
+
+    msg = await economy_find_panel(
+        ch,
+        custom_id
+    )
+
+    if not msg:
+        return
+
+    if (
+        not msg.embeds
+        or msg.embeds[0].to_dict() != embed.to_dict()
+    ):
+
+        await msg.edit(embed=embed)
+
+
+# ==========================================
+# VANILLA | AUTOMATICKA KONTROLA
+# ==========================================
+
+@tasks.loop(seconds=60)
+async def kontrola_ekonomiky():
+
+    g = bot.get_guild(SERVER_ID)
+
+    if not g:
+        return
+
+    panels = [
+        (
+            ECONOMY_CHANNEL,
+            "vm:economy:open",
+            economy_panel_embed
+        ),
+        (
+            WEEKLY_STATS_CHANNEL,
+            "vm:economy:weekly:current",
+            economy_weekly_embed
+        ),
+        (
+            MONTHLY_STATS_CHANNEL,
+            "vm:economy:monthly:current",
+            economy_monthly_embed
+        )
+    ]
+
+    for channel_id, custom_id, builder in panels:
+
+        try:
+
+            await economy_refresh_panel(
+                g,
+                channel_id,
+                custom_id,
+                builder(g.id)
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Aktualizace ekonomickeho panelu %s",
+                channel_id
+            )
+
+
+@kontrola_ekonomiky.before_loop
+async def pred_kontrolou_ekonomiky():
+
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def spustit_ekonomiku():
+
+    if not kontrola_ekonomiky.is_running():
+
+        kontrola_ekonomiky.start()
+
+        logging.info(
+            "Automaticka aktualizace ekonomiky aktivni."
+        )
+
+
+
+# ==========================================
+# VANILLA | HLAVNI EKONOMICKA TLACITKA
+# ==========================================
+
+class EconomyView(SafeView):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="OTEVŘÍT PODNIK",
+        emoji="🟢",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:economy:open",
+        row=0
+    )
+    async def open_business(self, i, b):
+
+        await economy_open(i)
+
+    @discord.ui.button(
+        label="UZAVŘÍT VEČER",
+        emoji="🔴",
+        style=discord.ButtonStyle.danger,
+        custom_id="vm:economy:close",
+        row=0
+    )
+    async def close_business(self, i, b):
+
+        await economy_close(i)
+
+    @discord.ui.button(
+        label="PŘIDAT PŘÍJEM",
+        emoji="💵",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:economy:income",
+        row=1
+    )
+    async def income(self, i, b):
+
+        await economy_income(i)
+
+    @discord.ui.button(
+        label="PŘIDAT VÝDAJ",
+        emoji="💸",
+        style=discord.ButtonStyle.danger,
+        custom_id="vm:economy:expense",
+        row=1
+    )
+    async def expense(self, i, b):
+
+        await economy_expense(i)
+
+    @discord.ui.button(
+        label="PŘIDAT ZÁKAZNÍKY",
+        emoji="👥",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:economy:customers",
+        row=2
+    )
+    async def customers(self, i, b):
+
+        await economy_customers(i)
+
+    @discord.ui.button(
+        label="AKTUÁLNÍ STAV",
+        emoji="📊",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:economy:status",
+        row=2
+    )
+    async def status(self, i, b):
+
+        await economy_status(i)
+
+    @discord.ui.button(
+        label="HISTORIE TRANSAKCÍ",
+        emoji="📋",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:economy:history",
+        row=3
+    )
+    async def history(self, i, b):
+
+        await economy_history(i)
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT PANEL",
+        emoji="🔄",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:economy:refresh",
+        row=3
+    )
+    async def refresh_panel(self, i, b):
+
+        if not economy_allowed(i):
+            return await respond(
+                i, "❌ Pouze vedení a pokladníci."
+            )
+
+        await defer(i)
+
+        await i.message.edit(
+            embed=economy_panel_embed(i.guild.id),
+            view=EconomyView()
+        )
+
+        await respond(
+            i, "✅ Ekonomický panel aktualizován."
+        )
+
+
+# ==========================================
+# VANILLA | NASTAVENI EKONOMIKY
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_ekonomiku",
+    description="Vytvoří hlavní ekonomický panel Vanilla"
+)
+async def nastavit_ekonomiku(
+    i: discord.Interaction
+):
+
+    if not strikes_allowed(i):
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    await defer(i)
+
+    ch = i.guild.get_channel(
+        ECONOMY_CHANNEL
+    )
+
+    if not ch:
+        return await respond(
+            i, "❌ Ekonomický kanál nebyl nalezen."
+        )
+
+    em = economy_panel_embed(
+        i.guild.id
+    )
+
+    msg = await economy_find_panel(
+        ch,
+        "vm:economy:open"
+    )
+
+    if msg:
+
+        await msg.edit(
+            embed=em,
+            view=EconomyView()
+        )
+
+    else:
+
+        msg = await ch.send(
+            embed=em,
+            view=EconomyView()
+        )
+
+    economy_message_cache[ch.id] = msg.id
+
+    write(
+        """
+        INSERT INTO economy_panels
+        (g,message_id)
+        VALUES(?,?)
+        ON CONFLICT(g) DO UPDATE SET
+        message_id=excluded.message_id
+        """,
+        (i.guild.id, msg.id)
+    )
+
+    await respond(
+        i,
+        f"✅ Ekonomický panel nastaven v {ch.mention}"
     )
 
 
