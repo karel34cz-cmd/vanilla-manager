@@ -710,3 +710,500 @@ async def ac_startup():
 # KONEC ACTIVITY CHECKU
 # ==========================================
 
+
+
+# ==========================================
+# VANILLA MANAGER - SYSTEM OMLUVENEK
+# ==========================================
+
+import sqlite3
+import discord
+from datetime import datetime as AbsenceDate
+from pathlib import Path
+
+ABSENCE_CHANNEL = 1577482904509095946
+ABSENCE_REVIEW_CHANNEL = 1577805724187238460
+
+Path("/data").mkdir(parents=True, exist_ok=True)
+
+absence_db = sqlite3.connect("/data/omluvenky.db")
+absence_db.row_factory = sqlite3.Row
+
+absence_db.execute("""
+CREATE TABLE IF NOT EXISTS omluvenky (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    name TEXT,
+    date_from TEXT,
+    date_to TEXT,
+    reason TEXT,
+    status TEXT DEFAULT 'pending',
+    message_id INTEGER,
+    reviewer INTEGER
+)
+""")
+absence_db.commit()
+
+
+def absence_owner(member):
+    return any(
+        role.name.casefold() in ("majitel", "spolumajitel")
+        for role in member.roles
+    )
+
+
+def absence_employee(member):
+    return any(
+        role.name.casefold() == "vanilla tým"
+        for role in member.roles
+    )
+
+
+class AbsenceModal(discord.ui.Modal, title="Vytvořit omluvenku"):
+
+    date_from = discord.ui.TextInput(
+        label="Datum od",
+        placeholder="DD.MM.RRRR",
+        max_length=10,
+        required=True
+    )
+
+    date_to = discord.ui.TextInput(
+        label="Datum do",
+        placeholder="DD.MM.RRRR",
+        max_length=10,
+        required=True
+    )
+
+    reason = discord.ui.TextInput(
+        label="Důvod omluvenky",
+        placeholder="Napiš důvod své nepřítomnosti...",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+        required=True
+    )
+
+    async def on_submit(self, interaction):
+
+        await interaction.response.defer(
+            ephemeral=True,
+            thinking=True
+        )
+
+        if not absence_employee(interaction.user):
+            return await interaction.followup.send(
+                "❌ Nejsi zaměstnanec Vanilla Unicorn.",
+                ephemeral=True
+            )
+
+        try:
+            start = AbsenceDate.strptime(
+                self.date_from.value, "%d.%m.%Y"
+            )
+            end = AbsenceDate.strptime(
+                self.date_to.value, "%d.%m.%Y"
+            )
+
+            if end < start:
+                raise ValueError
+
+        except ValueError:
+            return await interaction.followup.send(
+                "❌ Zkontroluj datum. Použij DD.MM.RRRR.",
+                ephemeral=True
+            )
+
+        pending = absence_db.execute(
+            """
+            SELECT id FROM omluvenky
+            WHERE user_id = ? AND status = 'pending'
+            """,
+            (interaction.user.id,)
+        ).fetchone()
+
+        if pending:
+            return await interaction.followup.send(
+                "⚠️ Již máš omluvenku čekající na schválení.",
+                ephemeral=True
+            )
+
+        channel = interaction.guild.get_channel(
+            ABSENCE_REVIEW_CHANNEL
+        )
+
+        if channel is None:
+            return await interaction.followup.send(
+                "❌ Schvalovací místnost nebyla nalezena.",
+                ephemeral=True
+            )
+
+        cursor = absence_db.execute(
+            """
+            INSERT INTO omluvenky
+            (user_id, name, date_from, date_to, reason)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                interaction.user.id,
+                interaction.user.display_name,
+                self.date_from.value,
+                self.date_to.value,
+                self.reason.value
+            )
+        )
+
+        absence_id = cursor.lastrowid
+        absence_db.commit()
+
+        embed = discord.Embed(
+            title="📋 VANILLA | NOVÁ OMLUVENKA",
+            color=0x9B59B6
+        )
+
+        embed.add_field(
+            name="👤 Zaměstnanec",
+            value=interaction.user.mention,
+            inline=False
+        )
+
+        embed.add_field(
+            name="📅 Datum od",
+            value=self.date_from.value,
+            inline=True
+        )
+
+        embed.add_field(
+            name="📅 Datum do",
+            value=self.date_to.value,
+            inline=True
+        )
+
+        embed.add_field(
+            name="📝 Důvod",
+            value=self.reason.value,
+            inline=False
+        )
+
+        embed.add_field(
+            name="📌 Stav",
+            value="⏳ Čeká na schválení",
+            inline=False
+        )
+
+        embed.set_footer(
+            text=f"Vanilla Manager | Omluvenka #{absence_id}"
+        )
+
+        roles = [
+            role for role in interaction.guild.roles
+            if role.name.casefold() in (
+                "majitel", "spolumajitel"
+            )
+        ]
+
+        mentions = " ".join(
+            role.mention for role in roles
+        )
+
+        try:
+            message = await channel.send(
+                content=mentions or None,
+                embed=embed,
+                view=AbsenceReviewView(),
+                allowed_mentions=discord.AllowedMentions(
+                    roles=roles,
+                    users=False,
+                    everyone=False
+                )
+            )
+
+        except discord.HTTPException:
+            absence_db.execute(
+                "DELETE FROM omluvenky WHERE id = ?",
+                (absence_id,)
+            )
+            absence_db.commit()
+
+            return await interaction.followup.send(
+                "❌ Bot nemůže odeslat omluvenku vedení. "
+                "Zkontroluj oprávnění místnosti.",
+                ephemeral=True
+            )
+
+        absence_db.execute(
+            "UPDATE omluvenky SET message_id = ? WHERE id = ?",
+            (message.id, absence_id)
+        )
+        absence_db.commit()
+
+        await interaction.followup.send(
+            "✅ Omluvenka byla odeslána vedení.",
+            ephemeral=True
+        )
+
+
+class AbsencePanelView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="VYTVOŘIT OMLUVENKU",
+        emoji="📝",
+        style=discord.ButtonStyle.success,
+        custom_id="vanilla_absence_create"
+    )
+    async def create_absence(self, interaction, button):
+
+        if not absence_employee(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Nejsi zaměstnanec Vanilla Unicorn.",
+                ephemeral=True
+            )
+
+        await interaction.response.send_modal(
+            AbsenceModal()
+        )
+
+
+class AbsenceReviewView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def process(self, interaction, approved):
+
+        if not absence_owner(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Omluvenky může schvalovat pouze vedení.",
+                ephemeral=True
+            )
+
+        await interaction.response.defer(
+            ephemeral=True,
+            thinking=True
+        )
+
+        row = absence_db.execute(
+            """
+            SELECT * FROM omluvenky
+            WHERE message_id = ?
+            """,
+            (interaction.message.id,)
+        ).fetchone()
+
+        if row is None or row["status"] != "pending":
+            return await interaction.followup.send(
+                "⚠️ Omluvenka již byla vyřízena nebo neexistuje.",
+                ephemeral=True
+            )
+
+        status = "approved" if approved else "rejected"
+
+        result = absence_db.execute(
+            """
+            UPDATE omluvenky
+            SET status = ?, reviewer = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (status, interaction.user.id, row["id"])
+        )
+        absence_db.commit()
+
+        if result.rowcount != 1:
+            return await interaction.followup.send(
+                "⚠️ Omluvenka již byla vyřízena.",
+                ephemeral=True
+            )
+
+        result_text = (
+            "✅ SCHVÁLENA" if approved
+            else "❌ ZAMÍTNUTA"
+        )
+
+        color = 0x2ECC71 if approved else 0xE74C3C
+
+        embed = discord.Embed(
+            title=f"OMLUVENKA | {result_text}",
+            color=color
+        )
+
+        embed.add_field(
+            name="👤 Zaměstnanec",
+            value=f"<@{row['user_id']}>",
+            inline=False
+        )
+
+        embed.add_field(
+            name="📅 Datum od",
+            value=row["date_from"],
+            inline=True
+        )
+
+        embed.add_field(
+            name="📅 Datum do",
+            value=row["date_to"],
+            inline=True
+        )
+
+        embed.add_field(
+            name="📝 Důvod",
+            value=row["reason"],
+            inline=False
+        )
+
+        embed.add_field(
+            name="👑 Vyřídil",
+            value=interaction.user.mention,
+            inline=False
+        )
+
+        embed.set_footer(text="Vanilla Manager")
+
+        edited = True
+
+        try:
+            await interaction.message.edit(
+                embed=embed,
+                view=None
+            )
+        except discord.HTTPException:
+            edited = False
+
+        dm_sent = False
+
+        try:
+            member = await bot.fetch_user(row["user_id"])
+
+            await member.send(
+                embed=discord.Embed(
+                    title=f"🦄 VANILLA | {result_text}",
+                    description=(
+                        f"Tvoje omluvenka byla vyřízena.\n\n"
+                        f"📅 Od: {row['date_from']}\n"
+                        f"📅 Do: {row['date_to']}\n"
+                        f"📌 Výsledek: {result_text}"
+                    ),
+                    color=color
+                )
+            )
+            dm_sent = True
+
+        except discord.HTTPException:
+            pass
+
+        notice = f"Omluvenka byla vyřízena: {result_text}"
+
+        if not dm_sent:
+            notice += "\n⚠️ Zaměstnanci nešlo odeslat DM."
+
+        if not edited:
+            notice += "\n⚠️ Původní zprávu nešlo upravit."
+
+        await interaction.followup.send(
+            notice,
+            ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="SCHVÁLIT",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="vanilla_absence_approve"
+    )
+    async def approve(self, interaction, button):
+        await self.process(interaction, True)
+
+    @discord.ui.button(
+        label="ZAMÍTNOUT",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        custom_id="vanilla_absence_reject"
+    )
+    async def reject(self, interaction, button):
+        await self.process(interaction, False)
+
+
+@bot.tree.command(
+    name="nastavit_omluvenky",
+    description="Vytvoří panel omluvenek Vanilla Unicorn."
+)
+async def nastavit_omluvenky(
+    interaction: discord.Interaction
+):
+
+    if not absence_owner(interaction.user):
+        return await interaction.response.send_message(
+            "❌ Tento příkaz je pouze pro vedení.",
+            ephemeral=True
+        )
+
+    await interaction.response.defer(
+        ephemeral=True,
+        thinking=True
+    )
+
+    channel = interaction.guild.get_channel(
+        ABSENCE_CHANNEL
+    )
+
+    if channel is None:
+        return await interaction.followup.send(
+            "❌ Místnost omluvenek nebyla nalezena.",
+            ephemeral=True
+        )
+
+    embed = discord.Embed(
+        title="🦄 VANILLA UNICORN | OMLUVENKY",
+        description=(
+            "Nemůžeš se dostavit do práce?\n\n"
+            "Klikni na tlačítko níže a vyplň omluvenku.\n\n"
+            "📅 Datum začátku nepřítomnosti\n"
+            "📅 Datum konce nepřítomnosti\n"
+            "📝 Důvod nepřítomnosti\n\n"
+            "O výsledku tě bude informovat Vanilla Manager."
+        ),
+        color=0x9B59B6
+    )
+
+    embed.set_footer(
+        text="Vanilla Unicorn | Personální systém"
+    )
+
+    try:
+        await channel.send(
+            embed=embed,
+            view=AbsencePanelView()
+        )
+    except discord.HTTPException:
+        return await interaction.followup.send(
+            "❌ Bot nemá oprávnění odeslat panel.",
+            ephemeral=True
+        )
+
+    await interaction.followup.send(
+        "✅ Panel omluvenek byl vytvořen.",
+        ephemeral=True
+    )
+
+
+absence_views_loaded = False
+
+
+@bot.listen("on_ready")
+async def absence_startup():
+
+    global absence_views_loaded
+
+    if not absence_views_loaded:
+
+        bot.add_view(AbsencePanelView())
+        bot.add_view(AbsenceReviewView())
+
+        absence_views_loaded = True
+
+        print("Vanilla Manager: Omluvenky aktivní.")
+
+# ==========================================
+# KONEC SYSTEMU OMLUVENEK
+# ==========================================
