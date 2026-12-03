@@ -1478,13 +1478,16 @@ async def command_error(interaction, error):
         interaction,
         "❌ Chyba příkazu. Podrobnosti jsou v Railway logách."
     )
-
-
 # ==========================================
 # SPUŠTĚNÍ VANILLA MANAGERU
 # ==========================================
-
+# ==========================================
+# VANILLA UNICORN | OMLUVENKY
+# ==========================================
 if __name__ == "__main__":
+
+
+
 
     token = os.getenv("DISCORD_TOKEN", "").strip()
 
