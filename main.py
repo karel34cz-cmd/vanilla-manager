@@ -1890,16 +1890,47 @@ class StrikeAddModal(
                     inline=False
                 )
 
+
             warnings = []
+
+            try:
+                await sync_strike_roles(g, u)
+
+            except Exception:
+                logging.exception("Aktualizace Strike role")
+                warnings.append(
+                    "⚠️ Strike uložen, ale roli nešlo změnit."
+                )
+
 
             ch = g.get_channel(STRIKES_HISTORY_CHANNEL)
 
             try:
                 if ch:
+ 
+                    ping_roles = [
+                        r for r in g.roles
+                        if r.name.casefold() in (
+                            "majitel",
+                            "spolumajitel",
+                            "spolumajitelka"
+                        )
+                    ] if count == 3 else []
+
                     await ch.send(
+                        content=(
+                            "🚨 " + " ".join(
+                                r.mention for r in ping_roles
+                            )
+                        ) if ping_roles else None,
                         embed=em,
-                        allowed_mentions=discord.AllowedMentions.none()
+                        allowed_mentions=discord.AllowedMentions(
+                            roles=ping_roles,
+                            users=False,
+                            everyone=False
+                        )
                     )
+
                 else:
                     warnings.append("Kanál historie nenalezen.")
             except discord.HTTPException:
@@ -2116,7 +2147,18 @@ class StrikeRemoveModal(
                 text=f"Vanilla Unicorn | Strike #{self.strike_id}"
             )
 
+
             warnings = []
+
+            try:
+                await sync_strike_roles(g, u)
+
+            except Exception:
+                logging.exception("Aktualizace Strike role")
+                warnings.append(
+                    "⚠️ Strike uložen, ale roli nešlo změnit."
+                )
+
 
             ch = g.get_channel(STRIKES_HISTORY_CHANNEL)
 
@@ -3199,6 +3241,98 @@ async def nastavit_striky(i: discord.Interaction):
         await respond(
             i, "❌ Panel nelze vytvořit. Zkontroluj oprávnění bota."
         )
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKÉ STRIKE ROLE
+# ==========================================
+
+STRIKE_ROLES = {
+    1: 1578178601004568649,
+    2: 1578178794366181446,
+    3: 1578178856647532614
+}
+
+
+async def sync_strike_roles(g, u):
+
+    m = await g.fetch_member(u)
+
+    count = one(
+        "SELECT COUNT(*) AS n FROM strikes "
+        "WHERE g=? AND u=? AND active=1",
+        (g.id, u)
+    )["n"]
+
+    count = min(count, 3)
+
+    roles = {
+        n: g.get_role(role_id)
+        for n, role_id in STRIKE_ROLES.items()
+    }
+
+    if any(r is None for r in roles.values()):
+        raise RuntimeError("Některá Strike role neexistuje.")
+
+    target = roles.get(count)
+
+    for r in roles.values():
+        if r in m.roles and r != target:
+            await m.remove_roles(
+                r,
+                reason="Aktualizace počtu striků"
+            )
+
+    if target and target not in m.roles:
+        await m.add_roles(
+            target,
+            reason="Aktualizace počtu striků"
+        )
+
+
+@bot.tree.command(
+    name="synchronizovat_striky",
+    description="Synchronizuje Strike role zaměstnanců"
+)
+async def synchronizovat_striky(i: discord.Interaction):
+
+    if not owner(i.user):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await defer(i)
+
+    g = i.guild
+    success = 0
+    errors = 0
+
+    rows = db.execute(
+        "SELECT u FROM employees WHERE g=?",
+        (g.id,)
+    ).fetchall()
+
+    users = {r["u"] for r in rows}
+
+    for role_id in STRIKE_ROLES.values():
+        r = g.get_role(role_id)
+        if r:
+            users.update(m.id for m in r.members)
+
+    for u in users:
+        try:
+            async with lock(g.id, u):
+                await sync_strike_roles(g, u)
+            success += 1
+
+        except Exception:
+            errors += 1
+            logging.exception("Synchronizace Strike role")
+
+    await respond(
+        i,
+        f"✅ Synchronizováno: {success}\n"
+        f"❌ Chyby: {errors}"
+    )
 
 
 
