@@ -805,7 +805,7 @@ class ReviewView(SafeView):
                     *roles,
                     reason="Vanilla registrace"
                 )
-
+                m = await i.guild.fetch_member(m.id)
                 await folder(
                     i.guild,
                     m,
