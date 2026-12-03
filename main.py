@@ -368,11 +368,14 @@ async def folder(g, m, name):
 
     for r in g.roles:
         if r.name.casefold() in (
-        "majitel", "spolumajitel", "spolumajitelka", "admin"
+            "majitel", "spolumajitel", "spolumajitelka",
+            "admin", "manažer"
         ):
             perms[r] = discord.PermissionOverwrite(
                 view_channel=True,
-                send_messages=r.name.casefold() != "admin",
+                send_messages=r.name.casefold() not in (
+                    "admin", "manažer"
+                ),
                 read_message_history=True
             )
 
@@ -1405,6 +1408,17 @@ class AbsencePanelView(SafeView):
             AbsenceModal()
         )
 
+    @discord.ui.button(
+        label="ZRUŠIT OMLUVENKU",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        custom_id="vanilla_absence_cancel"
+    )
+    async def cancel(self, i, b):
+        await defer(i)
+        await cancel_absence(i)
+
+
 
 # ==========================================
 # SCHVALOVÁNÍ OMLUVENEK
@@ -1834,6 +1848,185 @@ async def vytvorit_slozku_vedeni(
 # ==========================================
 # SPUŠTĚNÍ VANILLA MANAGERU
 # ==========================================
+
+# ==========================================
+# AUTOMATICKÁ ROLE OMLUVENKA
+# ==========================================
+
+from discord.ext import tasks
+from zoneinfo import ZoneInfo
+from datetime import datetime
+
+
+@tasks.loop(seconds=60)
+async def kontrola_omluvenek():
+
+    g = bot.get_guild(SERVER_ID)
+
+    if not g:
+        return
+
+    role_omluvenka = discord.utils.get(
+        g.roles,
+        name="Omluvenka"
+    )
+
+    if not role_omluvenka:
+        logging.warning("Chybí role Omluvenka.")
+        return
+
+    dnes = datetime.now(
+        ZoneInfo("Europe/Prague")
+    ).date()
+
+    aktivni = set()
+
+    rows = adb.execute(
+        """
+        SELECT user_id, date_from, date_to
+        FROM omluvenky
+        WHERE status='approved'
+        """
+    ).fetchall()
+
+    for row in rows:
+
+        try:
+            zacatek = datetime.strptime(
+                row["date_from"], "%d.%m.%Y"
+            ).date()
+
+            konec = datetime.strptime(
+                row["date_to"], "%d.%m.%Y"
+            ).date()
+
+            if zacatek <= dnes <= konec:
+                aktivni.add(int(row["user_id"]))
+
+        except (ValueError, TypeError):
+            continue
+
+    for user_id in aktivni:
+
+        member = g.get_member(user_id)
+
+        if not member:
+            try:
+                member = await g.fetch_member(user_id)
+            except discord.HTTPException:
+                continue
+
+        if role_omluvenka not in member.roles:
+
+            try:
+                await member.add_roles(
+                    role_omluvenka,
+                    reason="Aktivní schválená omluvenka"
+                )
+
+                logging.info(
+                    "Omluvenka přidána: %s", member
+                )
+
+            except discord.HTTPException:
+                logging.exception(
+                    "Nelze přidat roli Omluvenka"
+                )
+
+    for member in list(role_omluvenka.members):
+
+        if member.id not in aktivni:
+
+            try:
+                await member.remove_roles(
+                    role_omluvenka,
+                    reason="Omluvenka již není aktivní"
+                )
+
+                logging.info(
+                    "Omluvenka odebrána: %s", member
+                )
+
+            except discord.HTTPException:
+                logging.exception(
+                    "Nelze odebrat roli Omluvenka"
+                )
+
+
+@kontrola_omluvenek.before_loop
+async def pred_kontrolou_omluvenek():
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def spustit_kontrolu_omluvenek():
+
+    if not kontrola_omluvenek.is_running():
+
+        kontrola_omluvenek.start()
+
+        logging.info(
+            "Automatické omluvenky aktivní."
+        )
+
+
+
+async def cancel_absence(i):
+    async with lock(i.guild.id, i.user.id):
+        result = adb.execute(
+            """
+            UPDATE omluvenky
+            SET status='cancelled'
+            WHERE user_id=?
+            AND status IN ('pending', 'approved')
+            """,
+            (i.user.id,)
+        )
+        adb.commit()
+
+        if result.rowcount == 0:
+            return await respond(
+                i,
+                "Nemáš žádnou omluvenku ke zrušení."
+            )
+
+        role_omluvenka = discord.utils.get(
+            i.guild.roles,
+            name="Omluvenka"
+        )
+
+        if role_omluvenka and role_omluvenka in i.user.roles:
+            try:
+                await i.user.remove_roles(
+                    role_omluvenka,
+                    reason="Zaměstnanec zrušil omluvenku"
+                )
+            except discord.HTTPException:
+                logging.exception("Nelze odebrat roli Omluvenka")
+
+        ch = i.guild.get_channel(ABSENCE_REVIEW_CHANNEL)
+
+        if ch:
+            em = discord.Embed(
+                title="❌ OMLUVENKA ZRUŠENA",
+                description=(
+                    f"Zaměstnanec {i.user.mention} "
+                    "zrušil svou omluvenku."
+                ),
+                color=0xE74C3C
+            )
+
+            try:
+                await ch.send(embed=em)
+            except discord.HTTPException:
+                logging.exception("Nelze informovat vedení")
+
+        await respond(
+            i,
+            "✅ Tvoje omluvenka byla zrušena."
+        )
+
+
 
 if __name__ == "__main__":
 
