@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS payments (
 STRIKES_CHANNEL = 1578172789553102998
 STRIKES_HISTORY_CHANNEL = 1578172831743610880
 MAX_STRIKES = 3
-
+EMPLOYEE_OVERVIEW_CHANNEL = 1578183418565623899
 db.execute("""
 CREATE TABLE IF NOT EXISTS strikes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2589,7 +2589,9 @@ class Bot(commands.Bot):
         self.add_view(AbsencePanelView())
         self.add_view(AbsenceReviewView())
 
+
         self.add_view(StrikesView())
+        self.add_view(ManagementView())
 
         guild = discord.Object(id=SERVER_ID)
 
@@ -3332,6 +3334,516 @@ async def synchronizovat_striky(i: discord.Interaction):
         i,
         f"✅ Synchronizováno: {success}\n"
         f"❌ Chyby: {errors}"
+    )
+
+
+
+# ==========================================
+# VANILLA | PREHLED ZAMESTNANCU
+# ==========================================
+
+def management_data(g):
+
+    today = datetime.now(
+        ZoneInfo("Europe/Prague")
+    ).date()
+
+    rows = db.execute(
+        "SELECT * FROM employees WHERE g=?",
+        (g.id,)
+    ).fetchall()
+
+    absences = {}
+
+    for a in adb.execute(
+        "SELECT * FROM omluvenky "
+        "WHERE status='approved'"
+    ).fetchall():
+
+        try:
+            start = datetime.strptime(
+                a["date_from"], "%d.%m.%Y"
+            ).date()
+
+            end = datetime.strptime(
+                a["date_to"], "%d.%m.%Y"
+            ).date()
+
+            if start <= today <= end:
+                absences[a["user_id"]] = a
+
+        except (ValueError, TypeError):
+            continue
+
+    result = []
+
+    for e in rows:
+
+        m = g.get_member(e["u"])
+
+        if not m or m.bot:
+            continue
+
+        pos, rate = position(m)
+
+        if not rate:
+            continue
+
+        strikes = one(
+            "SELECT COUNT(*) AS n FROM strikes "
+            "WHERE g=? AND u=? AND active=1",
+            (g.id, m.id)
+        )["n"]
+
+        result.append({
+            "member": m,
+            "employee": e,
+            "name": e["name"],
+            "position": pos,
+            "rate": rate,
+            "working": bool(e["started"]),
+            "absence": absences.get(m.id),
+            "strikes": strikes,
+            "balance": e["earned"] - paid(g.id, m.id)
+        })
+
+    return result
+
+def management_embed(g):
+
+    data = management_data(g)
+
+    working = sum(
+        1 for e in data if e["working"]
+    )
+
+    absent = sum(
+        1 for e in data if e["absence"]
+    )
+
+    strikes = sum(
+        1 for e in data if e["strikes"] > 0
+    )
+
+    em = discord.Embed(
+        title="🦄 VANILLA UNICORN | MANAGEMENT",
+        description=(
+            "📊 Automatický přehled zaměstnanců\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=COLOR
+    )
+
+    em.add_field(
+        name="👥 Celkem zaměstnanců",
+        value=f"**{len(data)}**",
+        inline=True
+    )
+
+    em.add_field(
+        name="🟢 Právě pracuje",
+        value=f"**{working}**",
+        inline=True
+    )
+
+    em.add_field(
+        name="📅 Na omluvence",
+        value=f"**{absent}**",
+        inline=True
+    )
+
+    em.add_field(
+        name="⚠️ Zaměstnanci se strikem",
+        value=f"**{strikes}**",
+        inline=True
+    )
+
+    groups = [
+        ("🛡️ Security", [
+            "Vedení Security",
+            "Security",
+            "Zk.security"
+        ]),
+        ("🍸 Barmani", [
+            "Hlavní barman",
+            "Barman",
+            "Zk.barman"
+        ]),
+        ("💃 Tanečnice", ["Tanečnice"]),
+        ("🎧 DJ", ["DJ"]),
+        ("💵 Pokladníci", ["Pokladník"]),
+        ("👔 Manažeři", ["Manažer"])
+    ]
+
+    lines = []
+
+    for label, positions in groups:
+
+        count = sum(
+            1 for e in data
+            if e["position"] in positions
+        )
+
+        lines.append(
+            f"{label}: **{count}**"
+        )
+
+    em.add_field(
+        name="📋 Rozdělení personálu",
+        value="\n".join(lines),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Management System"
+    )
+
+    return em
+
+
+
+# ==========================================
+# VANILLA | MANAGEMENT TLACITKA
+# ==========================================
+
+async def management_list(i, mode):
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await defer(i)
+
+    data = management_data(i.guild)
+
+    titles = {
+        "all": "👥 VŠICHNI ZAMĚSTNANCI",
+        "working": "🟢 AKTIVNÍ SMĚNY",
+        "absence": "📅 AKTIVNÍ OMLUVENKY",
+        "strikes": "⚠️ ZAMĚSTNANCI SE STRIKY",
+        "unpaid": "💰 NEVYPLACENÉ MZDY"
+    }
+
+    if mode == "working":
+        data = [e for e in data if e["working"]]
+
+    elif mode == "absence":
+        data = [e for e in data if e["absence"]]
+
+    elif mode == "strikes":
+        data = [e for e in data if e["strikes"] > 0]
+
+    elif mode == "unpaid":
+        data = [e for e in data if e["balance"] > 0]
+
+    data.sort(key=lambda e: (
+        e["position"],
+        e["name"].casefold()
+    ))
+
+    if not data:
+        return await respond(
+            i, "📋 Žádné záznamy."
+        )
+
+    for offset in range(0, len(data), 10):
+
+        em = discord.Embed(
+            title=titles[mode],
+            color=COLOR,
+            description=f"Celkový počet: **{len(data)}**"
+        )
+
+        for e in data[offset:offset + 10]:
+
+            m = e["member"]
+            row = e["employee"]
+
+            value = (
+                f"👤 {m.mention}\n"
+                f"💼 Pozice: {e['position']}"
+            )
+
+            if mode == "all":
+
+                value += (
+                    f"\n{'🟢 Pracuje' if e['working'] else '🔴 Mimo směnu'}"
+                    f"\n⚠️ Strikes: {e['strikes']}/3"
+                )
+
+                if e["absence"]:
+                    value += "\n📅 Na omluvence"
+
+            elif mode == "working":
+
+                value += (
+                    f"\n⏱️ Začátek: <t:{row['started']}:R>"
+                    f"\n💰 Sazba: {money(row['rate'])}/h"
+                )
+
+            elif mode == "absence":
+
+                a = e["absence"]
+
+                value += (
+                    f"\n📅 Od: {a['date_from']}"
+                    f"\n📅 Do: {a['date_to']}"
+                    f"\n📝 Důvod: {a['reason'][:500]}"
+                )
+
+            elif mode == "strikes":
+
+                value += (
+                    f"\n⚠️ Strikes: {e['strikes']}/3"
+                )
+
+            elif mode == "unpaid":
+
+                value += (
+                    f"\n💰 K vyplacení: {money(e['balance'])}"
+                )
+
+            em.add_field(
+                name=e["name"],
+                value=value,
+                inline=False
+            )
+
+        em.set_footer(
+            text="Vanilla Unicorn | Management"
+        )
+
+        await i.followup.send(
+            embed=em,
+            ephemeral=True
+        )
+
+
+class ManagementView(SafeView):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="VŠICHNI ZAMĚSTNANCI",
+        emoji="👥",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:management:all",
+        row=0
+    )
+    async def all_employees(self, i, b):
+        await management_list(i, "all")
+
+    @discord.ui.button(
+        label="AKTIVNÍ SMĚNY",
+        emoji="🟢",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:management:working",
+        row=0
+    )
+    async def working(self, i, b):
+        await management_list(i, "working")
+
+    @discord.ui.button(
+        label="AKTIVNÍ OMLUVENKY",
+        emoji="📅",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:management:absence",
+        row=1
+    )
+    async def absence(self, i, b):
+        await management_list(i, "absence")
+
+    @discord.ui.button(
+        label="ZAMĚSTNANCI SE STRIKY",
+        emoji="⚠️",
+        style=discord.ButtonStyle.danger,
+        custom_id="vm:management:strikes",
+        row=1
+    )
+    async def strikes(self, i, b):
+        await management_list(i, "strikes")
+
+    @discord.ui.button(
+        label="NEVYPLACENÉ MZDY",
+        emoji="💰",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:management:unpaid",
+        row=2
+    )
+    async def unpaid(self, i, b):
+        await management_list(i, "unpaid")
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT PŘEHLED",
+        emoji="🔄",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:management:refresh",
+        row=2
+    )
+    async def update_overview(self, i, b):
+
+        if not strikes_allowed(i):
+            return await respond(i, "❌ Pouze vedení.")
+
+        await defer(i)
+
+        await i.message.edit(
+            embed=management_embed(i.guild),
+            view=ManagementView()
+        )
+
+        await respond(
+            i, "✅ Přehled aktualizován."
+        )
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKY MANAGEMENT
+# ==========================================
+
+management_message_id = None
+
+
+async def find_management_message(ch):
+
+    global management_message_id
+
+    if management_message_id:
+
+        try:
+            return await ch.fetch_message(
+                management_message_id
+            )
+
+        except discord.NotFound:
+            management_message_id = None
+
+    async for msg in ch.history(limit=100):
+
+        if msg.author.id != bot.user.id:
+            continue
+
+        if any(
+            getattr(item, "custom_id", None)
+            == "vm:management:all"
+            for row in msg.components
+            for item in row.children
+        ):
+
+            management_message_id = msg.id
+            return msg
+
+    return None
+
+
+@tasks.loop(seconds=60)
+async def kontrola_managementu():
+
+    try:
+
+        g = bot.get_guild(SERVER_ID)
+
+        if not g:
+            return
+
+        ch = g.get_channel(
+            EMPLOYEE_OVERVIEW_CHANNEL
+        )
+
+        if not ch:
+            return
+
+        msg = await find_management_message(ch)
+
+        if not msg:
+            return
+
+        em = management_embed(g)
+
+        if (
+            not msg.embeds
+            or msg.embeds[0].to_dict() != em.to_dict()
+        ):
+
+            await msg.edit(
+                embed=em,
+                view=ManagementView()
+            )
+
+    except Exception:
+
+        logging.exception(
+            "Automaticka aktualizace managementu"
+        )
+
+
+@kontrola_managementu.before_loop
+async def pred_kontrolou_managementu():
+
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def spustit_management():
+
+    if not kontrola_managementu.is_running():
+
+        kontrola_managementu.start()
+
+        logging.info(
+            "Automaticky management aktivni."
+        )
+
+
+
+# ==========================================
+# VANILLA | NASTAVENI MANAGEMENT PANELU
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_prehled",
+    description="Vytvoří přehled zaměstnanců Vanilla"
+)
+async def nastavit_prehled(i: discord.Interaction):
+
+    global management_message_id
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await defer(i)
+
+    ch = i.guild.get_channel(
+        EMPLOYEE_OVERVIEW_CHANNEL
+    )
+
+    if not ch:
+        return await respond(
+            i, "❌ Kanál přehledu nebyl nalezen."
+        )
+
+    msg = await find_management_message(ch)
+
+    if msg:
+
+        await msg.edit(
+            embed=management_embed(i.guild),
+            view=ManagementView()
+        )
+
+    else:
+
+        msg = await ch.send(
+            embed=management_embed(i.guild),
+            view=ManagementView()
+        )
+
+    management_message_id = msg.id
+
+    await respond(
+        i,
+        f"✅ Management panel nastaven v {ch.mention}"
     )
 
 
