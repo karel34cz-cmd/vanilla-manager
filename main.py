@@ -342,13 +342,79 @@ async def folder(g, m, name):
 
     e = employee(g.id, m.id)
 
+
+    roles = {r.name.casefold() for r in m.roles}
+
+    if "majitel" in roles:
+        category_name = "👑 Vanilla | Vedení"
+        prefix = "🟡"
+
+    elif roles & {"spolumajitel", "spolumajitelka"}:
+        category_name = "👑 Vanilla | Vedení"
+        prefix = "🔵"
+
+    elif "manažer" in roles:
+        category_name = "👑 Vanilla | Vedení"
+        prefix = "🟠"
+
+    elif "vedení security" in roles:
+        category_name = "🛡️ Vanilla | Security"
+        prefix = "🟣"
+
+    elif "security" in roles:
+        category_name = "🛡️ Vanilla | Security"
+        prefix = "🟢"
+
+    elif "zk.security" in roles:
+        category_name = "🛡️ Vanilla | Security"
+        prefix = "🔴"
+
+    elif roles & {"hl.barman", "hlavní barman"}:
+        category_name = "🍸 Vanilla | Barmani"
+        prefix = "🟣"
+
+    elif "barman" in roles:
+        category_name = "🍸 Vanilla | Barmani"
+        prefix = "🟢"
+
+    elif "zk.barman" in roles:
+        category_name = "🍸 Vanilla | Barmani"
+        prefix = "🔴"
+
+    elif "tanečnice" in roles:
+        category_name = "💃 Vanilla | Tanečnice"
+        prefix = "🩷"
+
+    elif "dj" in roles:
+        category_name = "🎧 Vanilla | DJ"
+        prefix = "🔵"
+
+    elif "pokladník" in roles:
+        category_name = "💵 Vanilla | Pokladníci"
+        prefix = "🟡"
+
+    else:
+        category_name = CATEGORY
+        prefix = "⚪"
+
     cat = discord.utils.get(
         g.categories,
-        name=CATEGORY
+        name=category_name
     )
 
     if not cat:
-        cat = await g.create_category(CATEGORY)
+        cat = await g.create_category(
+            category_name,
+            overwrites={
+                g.default_role: discord.PermissionOverwrite(
+                    view_channel=False
+                ),
+                g.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    manage_channels=True
+                )
+            }
+        )
 
     perms = {
         g.default_role: discord.PermissionOverwrite(
@@ -390,15 +456,21 @@ async def folder(g, m, name):
             None
         )
 
+
     if not ch:
         ch = await g.create_text_channel(
-            f"📁-{name[:55]}",
+            f"{prefix}📁・{name[:55]}",
             category=cat,
             topic=f"vanilla:{m.id}",
             overwrites=perms
         )
     else:
-        await ch.edit(name=f"📁-{name[:55]}", overwrites=perms)
+        await ch.edit(
+            name=f"{prefix}📁・{name[:55]}",
+            category=cat,
+            sync_permissions=False,
+            overwrites=perms
+        )
 
     write(
         """
@@ -1784,22 +1856,39 @@ async def nastavit_omluvenky(
 # AUTOMATICKÁ AKTUALIZACE PRACOVNÍ KARTY
 # ==========================================
 
+
 @bot.event
 async def on_member_update(before, after):
 
-    if (
-        before.roles != after.roles
-        and employee(after.guild.id, after.id)
-    ):
+    if before.roles == after.roles:
+        return
+
+    if after.guild.id != SERVER_ID:
+        return
+
+    async with lock(after.guild.id, after.id):
+
+        e = employee(after.guild.id, after.id)
+
+        if not e:
+            return
+
         try:
-            await refresh(
-                after.guild,
-                after.id
-            )
+            if position(before) != position(after) or owner(before) != owner(after):
+                if after.guild.get_channel(e["channel"] or 0):
+                    await folder(
+                        after.guild,
+                        after,
+                        e["name"]
+                    )
+            else:
+                await refresh(after.guild, after.id)
+
         except Exception:
             logging.exception(
-                "Obnova karty po změně role"
+                "Aktualizace slozky po zmene role"
             )
+
 
 
 @bot.tree.error
