@@ -71,6 +71,32 @@ CREATE TABLE IF NOT EXISTS payments (
 );
 """)
 
+# ==========================================
+# VANILLA | STRIKES SYSTEM
+# ==========================================
+
+STRIKES_CHANNEL = 1578172789553102998
+STRIKES_HISTORY_CHANNEL = 1578172831743610880
+MAX_STRIKES = 3
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS strikes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    u INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    issued_by INTEGER NOT NULL,
+    issued_at INTEGER NOT NULL,
+    active INTEGER DEFAULT 1,
+    removed_by INTEGER,
+    removed_at INTEGER,
+    remove_reason TEXT
+)
+""")
+
+db.commit()
+
+
 adb = sqlite3.connect(DATA / "omluvenky.db")
 adb.row_factory = sqlite3.Row
 
@@ -248,7 +274,11 @@ def card(g, e, m):
 
     fields = [
         ("Pozice", pos),
+
+        ("⚠️ Strikes", f"{one('SELECT COUNT(*) AS n FROM strikes WHERE g=? AND u=? AND active=1', (g.id, e['u']))['n']}/{MAX_STRIKES}"),
+
         (
+
             "Směna",
             f"🟢 Od <t:{e['started']}:R>"
             if e["started"]
@@ -1621,6 +1651,883 @@ class AbsenceReviewView(SafeView):
 # VANILLA MANAGER | BOT
 # ==========================================
 
+# ==========================================
+# VANILLA | STRIKES PANEL
+# ==========================================
+
+class StrikesView(SafeView):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="PŘIDAT STRIKE",
+        emoji="⚠️",
+        style=discord.ButtonStyle.danger,
+        custom_id="vanilla:strikes:add",
+        row=0
+    )
+    async def add_strike(self, i, b):
+        await open_strikes(i, "add")
+
+    @discord.ui.button(
+        label="ODEBRAT STRIKE",
+        emoji="➖",
+        style=discord.ButtonStyle.success,
+        custom_id="vanilla:strikes:remove",
+        row=0
+    )
+    async def remove_strike(self, i, b):
+        await open_strikes(i, "remove")
+
+    @discord.ui.button(
+        label="VYHLEDAT ZAMĚSTNANCE",
+        emoji="👤",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vanilla:strikes:search",
+        row=1
+    )
+    async def search_employee(self, i, b):
+        await open_strikes(i, "search")
+
+    @discord.ui.button(
+        label="PŘEHLED VŠECH STRIKŮ",
+        emoji="📊",
+        style=discord.ButtonStyle.primary,
+        custom_id="vanilla:strikes:overview",
+        row=1
+    )
+    async def overview(self, i, b):
+        await strikes_overview(i)
+
+
+
+# ==========================================
+# STRIKES | VÝBĚR ZAMĚSTNANCE
+# ==========================================
+
+def strikes_allowed(i):
+    return (
+        i.guild is not None
+        and i.guild.id == SERVER_ID
+        and isinstance(i.user, discord.Member)
+        and owner(i.user)
+    )
+
+
+async def open_strikes(i, action):
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await i.response.send_message(
+        "👤 Vyber zaměstnance Vanilla Unicorn:",
+        view=StrikeEmployeeView(action, i.user.id),
+        ephemeral=True
+    )
+
+
+class StrikeEmployeeView(SafeView):
+
+    def __init__(self, action, reviewer):
+        super().__init__(timeout=300)
+        self.action = action
+        self.reviewer = reviewer
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="Vyhledej zaměstnance...",
+        min_values=1,
+        max_values=1
+    )
+    async def select_employee(self, i, select):
+
+        if not strikes_allowed(i) or i.user.id != self.reviewer:
+            return await respond(i, "❌ Bez oprávnění.")
+
+        m = select.values[0]
+
+        e = employee(i.guild.id, m.id)
+
+        if not e:
+            return await respond(
+                i, "❌ Tento člen není evidovaný zaměstnanec."
+            )
+
+        if self.action == "add":
+
+            if not isinstance(m, discord.Member) or not position(m)[1]:
+                return await respond(
+                    i, "❌ Člen nemá pracovní pozici."
+                )
+
+            await i.response.send_modal(
+                StrikeAddModal(m.id)
+            )
+
+        elif self.action == "remove":
+
+            await show_strike_removal(i, m.id)
+
+        elif self.action == "search":
+
+            await show_employee_strikes(i, m.id)
+
+
+
+# ==========================================
+# STRIKES | UDĚLENÍ STRIKU
+# ==========================================
+
+class StrikeAddModal(
+    discord.ui.Modal,
+    title="Udělit zaměstnanci strike"
+):
+
+    reason = discord.ui.TextInput(
+        label="Důvod udělení striku",
+        placeholder="Napiš důvod...",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+        required=True
+    )
+
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not strikes_allowed(i):
+            return await respond(i, "❌ Bez oprávnění.")
+
+        g = i.guild
+        u = self.user_id
+
+        async with lock(g.id, u):
+
+            e = employee(g.id, u)
+            m = g.get_member(u)
+
+            if not e or not m or not position(m)[1]:
+                return await respond(
+                    i, "❌ Zaměstnanec nenalezen."
+                )
+
+            count = one(
+                "SELECT COUNT(*) AS n FROM strikes "
+                "WHERE g=? AND u=? AND active=1",
+                (g.id, u)
+            )["n"]
+
+            if count >= MAX_STRIKES:
+                return await respond(
+                    i, "❌ Zaměstnanec již má 3/3 striky."
+                )
+
+            now = int(time.time())
+            reason = self.reason.value.strip()
+
+            if not reason:
+                return await respond(i, "❌ Vyplň důvod.")
+
+            strike_id = write(
+                "INSERT INTO strikes "
+                "(g,u,reason,issued_by,issued_at) "
+                "VALUES(?,?,?,?,?)",
+                (g.id, u, reason, i.user.id, now)
+            ).lastrowid
+
+            count += 1
+
+            em = discord.Embed(
+                title="⚠️ VANILLA | UDĚLENÝ STRIKE",
+                color=0xE74C3C
+            )
+
+            em.add_field(
+                name="👤 Zaměstnanec",
+                value=f"{e['name']} • {m.mention}",
+                inline=False
+            )
+
+            em.add_field(
+                name="💼 Pozice",
+                value=position(m)[0]
+            )
+
+            em.add_field(
+                name="⚠️ Počet striků",
+                value=f"{count}/{MAX_STRIKES}"
+            )
+
+            em.add_field(
+                name="📝 Důvod",
+                value=reason,
+                inline=False
+            )
+
+            em.add_field(
+                name="👑 Udělil",
+                value=i.user.mention
+            )
+
+            em.add_field(
+                name="📅 Datum",
+                value=f"<t:{now}:f>"
+            )
+
+            em.set_footer(
+                text=f"Vanilla Unicorn | Strike #{strike_id}"
+            )
+
+            if count >= MAX_STRIKES:
+                em.add_field(
+                    name="🚨 UPOZORNĚNÍ",
+                    value="Dosaženo maximálního počtu striků. Vedení musí rozhodnout o dalším postupu.",
+                    inline=False
+                )
+
+            warnings = []
+
+            ch = g.get_channel(STRIKES_HISTORY_CHANNEL)
+
+            try:
+                if ch:
+                    await ch.send(
+                        embed=em,
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+                else:
+                    warnings.append("Kanál historie nenalezen.")
+            except discord.HTTPException:
+                warnings.append("Historii nešlo odeslat.")
+
+            try:
+                await m.send(embed=em)
+            except discord.HTTPException:
+                warnings.append("Zaměstnanec má nedostupné DM.")
+
+            try:
+                await refresh(g, u)
+            except Exception:
+                logging.exception("Aktualizace striku na kartě")
+                warnings.append("Kartu nešlo aktualizovat.")
+
+            result = (
+                f"✅ Strike udělen zaměstnanci {e['name']}.\n"
+                f"⚠️ Aktuální počet: {count}/{MAX_STRIKES}"
+            )
+
+            if warnings:
+                result += "\n" + "\n".join(warnings)
+
+            await respond(i, result)
+
+
+
+# ==========================================
+# STRIKES | ODEBRÁNÍ STRIKU
+# ==========================================
+
+async def show_strike_removal(i, user_id):
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Bez oprávnění.")
+
+    rows = db.execute(
+        "SELECT * FROM strikes "
+        "WHERE g=? AND u=? AND active=1 "
+        "ORDER BY issued_at DESC",
+        (i.guild.id, user_id)
+    ).fetchall()
+
+    if not rows:
+        return await respond(
+            i, "🟢 Zaměstnanec nemá žádné aktivní striky."
+        )
+
+    await i.response.send_message(
+        "⚠️ Vyber strike, který chceš odebrat:",
+        view=StrikeRemoveView(
+            user_id, rows, i.user.id
+        ),
+        ephemeral=True
+    )
+
+
+class StrikeRemoveView(SafeView):
+
+    def __init__(self, user_id, rows, reviewer):
+
+        super().__init__(timeout=300)
+
+        self.user_id = user_id
+        self.reviewer = reviewer
+
+        select = discord.ui.Select(
+            placeholder="Vyber strike k odebrání...",
+            options=[
+                discord.SelectOption(
+                    label=f"Strike #{r['id']}",
+                    description=r["reason"][:100],
+                    value=str(r["id"])
+                )
+                for r in rows[:25]
+            ]
+        )
+
+        select.callback = self.selected
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.reviewer
+        ):
+            return await respond(i, "❌ Bez oprávnění.")
+
+        strike_id = int(i.data["values"][0])
+
+        await i.response.send_modal(
+            StrikeRemoveModal(
+                self.user_id, strike_id
+            )
+        )
+
+
+class StrikeRemoveModal(
+    discord.ui.Modal,
+    title="Odebrat zaměstnanci strike"
+):
+
+    reason = discord.ui.TextInput(
+        label="Důvod odebrání striku",
+        placeholder="Napiš důvod odebrání...",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+        required=True
+    )
+
+    def __init__(self, user_id, strike_id):
+
+        super().__init__()
+
+        self.user_id = user_id
+        self.strike_id = strike_id
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not strikes_allowed(i):
+            return await respond(i, "❌ Bez oprávnění.")
+
+        g = i.guild
+        u = self.user_id
+
+        async with lock(g.id, u):
+
+            e = employee(g.id, u)
+            m = g.get_member(u)
+
+            if not e:
+                return await respond(
+                    i, "❌ Zaměstnanec nenalezen."
+                )
+
+            strike = one(
+                "SELECT * FROM strikes "
+                "WHERE id=? AND g=? AND u=? AND active=1",
+                (self.strike_id, g.id, u)
+            )
+
+            if not strike:
+                return await respond(
+                    i, "❌ Strike již byl odebrán nebo neexistuje."
+                )
+
+            now = int(time.time())
+            reason = self.reason.value.strip()
+
+            if not reason:
+                return await respond(
+                    i, "❌ Vyplň důvod odebrání."
+                )
+
+            write(
+                "UPDATE strikes SET active=0, "
+                "removed_by=?, removed_at=?, remove_reason=? "
+                "WHERE id=? AND g=? AND u=? AND active=1",
+                (
+                    i.user.id, now, reason,
+                    self.strike_id, g.id, u
+                )
+            )
+
+            count = one(
+                "SELECT COUNT(*) AS n FROM strikes "
+                "WHERE g=? AND u=? AND active=1",
+                (g.id, u)
+            )["n"]
+
+            em = discord.Embed(
+                title="🟢 VANILLA | ODEBRANÝ STRIKE",
+                color=0x2ECC71
+            )
+
+            em.add_field(
+                name="👤 Zaměstnanec",
+                value=f"{e['name']} • <@{u}>",
+                inline=False
+            )
+
+            em.add_field(
+                name="⚠️ Aktuální počet striků",
+                value=f"{count}/{MAX_STRIKES}"
+            )
+
+            em.add_field(
+                name="📋 Původní důvod striku",
+                value=strike["reason"],
+                inline=False
+            )
+
+            em.add_field(
+                name="📝 Důvod odebrání",
+                value=reason,
+                inline=False
+            )
+
+            em.add_field(
+                name="👑 Odebral",
+                value=i.user.mention
+            )
+
+            em.add_field(
+                name="📅 Datum",
+                value=f"<t:{now}:f>"
+            )
+
+            em.set_footer(
+                text=f"Vanilla Unicorn | Strike #{self.strike_id}"
+            )
+
+            warnings = []
+
+            ch = g.get_channel(STRIKES_HISTORY_CHANNEL)
+
+            try:
+                if ch:
+                    await ch.send(
+                        embed=em,
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+                else:
+                    warnings.append("Kanál historie nenalezen.")
+
+            except discord.HTTPException:
+                warnings.append("Historii nešlo odeslat.")
+
+            try:
+                if m:
+                    await m.send(embed=em)
+                else:
+                    warnings.append("Zaměstnanec není na serveru.")
+
+            except discord.HTTPException:
+                warnings.append("Zaměstnanec má nedostupné DM.")
+
+            try:
+                await refresh(g, u)
+
+            except Exception:
+                logging.exception("Aktualizace pracovní karty")
+                warnings.append("Kartu nešlo aktualizovat.")
+
+            result = (
+                f"✅ Strike odebrán zaměstnanci {e['name']}.\n"
+                f"⚠️ Aktuální počet: {count}/{MAX_STRIKES}"
+            )
+
+            if warnings:
+                result += "\n" + "\n".join(warnings)
+
+            await respond(i, result)
+
+
+
+# ==========================================
+# STRIKES | HISTORIE ZAMĚSTNANCE
+# ==========================================
+
+async def show_employee_strikes(i, user_id):
+
+    await defer(i)
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Bez oprávnění.")
+
+    g = i.guild
+    e = employee(g.id, user_id)
+    m = g.get_member(user_id)
+
+    if not e:
+        return await respond(
+            i, "❌ Zaměstnanec nenalezen."
+        )
+
+    rows = db.execute(
+        "SELECT * FROM strikes "
+        "WHERE g=? AND u=? "
+        "ORDER BY issued_at DESC, id DESC",
+        (g.id, user_id)
+    ).fetchall()
+
+    active = sum(1 for r in rows if r["active"])
+    removed = len(rows) - active
+
+    color = (
+        0xE74C3C if active >= MAX_STRIKES
+        else 0xF1C40F if active
+        else 0x2ECC71
+    )
+
+    em = discord.Embed(
+        title="📋 VANILLA | PŘEHLED ZAMĚSTNANCE",
+        description=f"**{e['name']}** • <@{user_id}>",
+        color=color
+    )
+
+    em.add_field(
+        name="💼 Pozice",
+        value=position(m)[0] if m else "Neznámá"
+    )
+
+    em.add_field(
+        name="⚠️ Aktivní striky",
+        value=f"{active}/{MAX_STRIKES}"
+    )
+
+    em.add_field(
+        name="🟢 Odebrané striky",
+        value=str(removed)
+    )
+
+    em.add_field(
+        name="📊 Celkem uděleno",
+        value=str(len(rows))
+    )
+
+    if active >= MAX_STRIKES:
+        status = "🔴 MAXIMÁLNÍ POČET STRIKŮ"
+    elif active:
+        status = "🟠 ZAMĚSTNANEC MÁ STRIKE"
+    else:
+        status = "🟢 BEZ AKTIVNÍCH STRIKŮ"
+
+    em.add_field(
+        name="📌 Stav zaměstnance",
+        value=status,
+        inline=False
+    )
+
+    if m:
+        em.set_thumbnail(url=m.display_avatar.url)
+
+    em.set_footer(
+        text="Vanilla Unicorn | Management"
+    )
+
+    await i.followup.send(
+        embed=em,
+        ephemeral=True
+    )
+
+    if not rows:
+        return await respond(
+            i, "🟢 Zaměstnanec nemá žádnou historii striků."
+        )
+
+    await i.followup.send(
+        embed=strike_history_embed(rows, 0),
+        view=StrikeHistoryView(
+            rows, i.user.id
+        ),
+        ephemeral=True
+    )
+
+
+def strike_history_embed(rows, page):
+
+    r = rows[page]
+
+    em = discord.Embed(
+        title=f"📋 HISTORIE | STRIKE #{r['id']}",
+        color=0xE74C3C if r["active"] else 0x2ECC71
+    )
+
+    em.add_field(
+        name="📌 Stav",
+        value=(
+            "🔴 AKTIVNÍ"
+            if r["active"]
+            else "🟢 ODEBRANÝ"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="📝 Důvod udělení",
+        value=r["reason"],
+        inline=False
+    )
+
+    em.add_field(
+        name="👑 Udělil",
+        value=f"<@{r['issued_by']}>"
+    )
+
+    em.add_field(
+        name="📅 Datum udělení",
+        value=f"<t:{r['issued_at']}:f>"
+    )
+
+    if not r["active"]:
+
+        em.add_field(
+            name="📝 Důvod odebrání",
+            value=r["remove_reason"] or "Neuvedeno",
+            inline=False
+        )
+
+        em.add_field(
+            name="👑 Odebral",
+            value=(
+                f"<@{r['removed_by']}>"
+                if r["removed_by"]
+                else "Neznámý"
+            )
+        )
+
+        em.add_field(
+            name="📅 Datum odebrání",
+            value=(
+                f"<t:{r['removed_at']}:f>"
+                if r["removed_at"]
+                else "Neznámé"
+            )
+        )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Záznam {page + 1}/{len(rows)}"
+    )
+
+    return em
+
+
+class StrikeHistoryView(SafeView):
+
+    def __init__(self, rows, reviewer):
+
+        super().__init__(timeout=300)
+
+        self.rows = rows
+        self.reviewer = reviewer
+        self.page = 0
+
+        self.update_buttons()
+
+    def update_buttons(self):
+
+        self.previous.disabled = self.page == 0
+        self.next_page.disabled = (
+            self.page >= len(self.rows) - 1
+        )
+
+    async def change_page(self, i, direction):
+
+        if (
+            not strikes_allowed(i)
+            or i.user.id != self.reviewer
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        self.page = max(
+            0,
+            min(
+                len(self.rows) - 1,
+                self.page + direction
+            )
+        )
+
+        self.update_buttons()
+
+        await i.response.edit_message(
+            embed=strike_history_embed(
+                self.rows, self.page
+            ),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="PŘEDCHOZÍ",
+        emoji="⬅️",
+        style=discord.ButtonStyle.secondary
+    )
+    async def previous(self, i, b):
+        await self.change_page(i, -1)
+
+    @discord.ui.button(
+        label="DALŠÍ",
+        emoji="➡️",
+        style=discord.ButtonStyle.primary
+    )
+    async def next_page(self, i, b):
+        await self.change_page(i, 1)
+
+
+
+# ==========================================
+# STRIKES | CELKOVÝ PŘEHLED
+# ==========================================
+
+async def strikes_overview(i):
+
+    await defer(i)
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Bez oprávnění.")
+
+    g = i.guild
+
+    rows = db.execute(
+        """
+        SELECT e.u, e.name,
+        COUNT(s.id) AS strikes
+        FROM employees e
+        LEFT JOIN strikes s
+        ON s.g=e.g AND s.u=e.u AND s.active=1
+        WHERE e.g=?
+        GROUP BY e.u, e.name
+        ORDER BY strikes DESC, e.name
+        """,
+        (g.id,)
+    ).fetchall()
+
+    groups = {0: [], 1: [], 2: [], 3: []}
+
+    for r in rows:
+
+        m = g.get_member(r["u"])
+
+        if not m or not position(m)[1]:
+            continue
+
+        count = min(r["strikes"], MAX_STRIKES)
+
+        groups[count].append(
+            f"**{discord.utils.escape_markdown(r['name'])}** • "
+            f"{position(m)[0]} • <@{r['u']}>"
+        )
+
+    total = sum(len(v) for v in groups.values())
+
+    active = one(
+        "SELECT COUNT(*) AS n FROM strikes "
+        "WHERE g=? AND active=1",
+        (g.id,)
+    )["n"]
+
+    removed = one(
+        "SELECT COUNT(*) AS n FROM strikes "
+        "WHERE g=? AND active=0",
+        (g.id,)
+    )["n"]
+
+    em = discord.Embed(
+        title="📊 VANILLA | PŘEHLED VŠECH STRIKŮ",
+        description="Aktuální přehled zaměstnanců a striků.",
+        color=0xE74C3C if groups[3] else COLOR
+    )
+
+    fields = [
+        ("👥 Zaměstnanci", total),
+        ("⚠️ Aktivní striky v evidenci", active),
+        ("📋 Historicky odebráno", removed),
+        ("🟢 Bez striků", len(groups[0])),
+        ("🟡 1/3 strike", len(groups[1])),
+        ("🟠 2/3 striky", len(groups[2])),
+        ("🔴 3/3 striky", len(groups[3]))
+    ]
+
+    for name, value in fields:
+        em.add_field(
+            name=name,
+            value=str(value)
+        )
+
+    em.add_field(
+        name="📌 Celkový stav",
+        value=(
+            "🚨 Někteří zaměstnanci mají 3/3 striky."
+            if groups[3]
+            else "🟢 Nikdo nemá maximální počet striků."
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Management"
+    )
+
+    await i.followup.send(
+        embed=em,
+        ephemeral=True
+    )
+
+    labels = {
+        3: ("🔴 ZAMĚSTNANCI | 3/3 STRIKY", 0xE74C3C),
+        2: ("🟠 ZAMĚSTNANCI | 2/3 STRIKY", 0xE67E22),
+        1: ("🟡 ZAMĚSTNANCI | 1/3 STRIKE", 0xF1C40F)
+    }
+
+    for count in (3, 2, 1):
+
+        members = groups[count]
+
+        if not members:
+            continue
+
+        title, color = labels[count]
+
+        for start in range(0, len(members), 10):
+
+            part = members[start:start + 10]
+
+            detail = discord.Embed(
+                title=title,
+                description="\n\n".join(part),
+                color=color
+            )
+
+            detail.set_footer(
+                text="Vanilla Unicorn | Strikes System"
+            )
+
+            await i.followup.send(
+                embed=detail,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+
+
+
 class Bot(commands.Bot):
 
     async def setup_hook(self):
@@ -1639,6 +2546,8 @@ class Bot(commands.Bot):
 
         self.add_view(AbsencePanelView())
         self.add_view(AbsenceReviewView())
+
+        self.add_view(StrikesView())
 
         guild = discord.Object(id=SERVER_ID)
 
@@ -2186,6 +3095,110 @@ async def presunout_slozky(i: discord.Interaction):
         f"⏭️ Preskoceno: {preskoceno}\n"
         f"❌ Chyby: {chyby}"
     )
+
+
+
+# ==========================================
+# STRIKES | VYTVOŘENÍ PANELU
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_striky",
+    description="Vytvoří hlavní panel systému striků."
+)
+async def nastavit_striky(i: discord.Interaction):
+
+    await defer(i)
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    ch = i.guild.get_channel(STRIKES_CHANNEL)
+
+    if not ch:
+        return await respond(
+            i, "❌ Kanál strikes nebyl nalezen."
+        )
+
+    em = discord.Embed(
+        title="⚠️ VANILLA | STRIKES SYSTEM",
+        description=(
+            "Oficiální systém evidence striků "
+            "zaměstnanců Vanilla Unicorn.\n\n"
+            "⚠️ **PŘIDAT STRIKE**\n"
+            "Udělení striku zaměstnanci.\n\n"
+            "➖ **ODEBRAT STRIKE**\n"
+            "Odebrání aktivního striku.\n\n"
+            "👤 **VYHLEDAT ZAMĚSTNANCE**\n"
+            "Zobrazení striků a kompletní historie.\n\n"
+            "📊 **PŘEHLED VŠECH STRIKŮ**\n"
+            "Celkový přehled zaměstnanců."
+        ),
+        color=0xE74C3C
+    )
+
+    em.add_field(
+        name="📋 Pravidla systému",
+        value=(
+            "🟢 0/3 – Bez striků\n"
+            "🟡 1/3 – První strike\n"
+            "🟠 2/3 – Druhý strike\n"
+            "🔴 3/3 – Maximální počet striků"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="🔒 Oprávnění",
+        value=(
+            "Majitel • Spolumajitel • Spolumajitelka"
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Management"
+    )
+
+    try:
+
+        async for msg in ch.history(limit=100):
+
+            if msg.author.id != bot.user.id:
+                continue
+
+            if any(
+                getattr(item, "custom_id", None)
+                == "vanilla:strikes:add"
+                for row in msg.components
+                for item in row.children
+            ):
+
+                await msg.edit(
+                    embed=em,
+                    view=StrikesView()
+                )
+
+                return await respond(
+                    i, "✅ Panel striků byl aktualizován."
+                )
+
+        await ch.send(
+            embed=em,
+            view=StrikesView()
+        )
+
+        await respond(
+            i, f"✅ Panel striků vytvořen: {ch.mention}"
+        )
+
+    except discord.HTTPException:
+
+        logging.exception("Vytvoření panelu striků")
+
+        await respond(
+            i, "❌ Panel nelze vytvořit. Zkontroluj oprávnění bota."
+        )
 
 
 
