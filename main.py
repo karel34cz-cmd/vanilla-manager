@@ -2117,6 +2117,68 @@ async def cancel_absence(i):
 
 
 
+@bot.tree.command(
+    name="presunout_slozky",
+    description="Rozdeli existujici slozky podle pozic."
+)
+async def presunout_slozky(i: discord.Interaction):
+
+    await defer(i)
+
+    if not i.guild or i.guild.id != SERVER_ID:
+        return await respond(i, "Nespravny server.")
+
+    if not owner(i.user):
+        return await respond(i, "Pouze vedeni.")
+
+    rows = db.execute(
+        "SELECT * FROM employees WHERE g=?",
+        (i.guild.id,)
+    ).fetchall()
+
+    hotovo = 0
+    chyby = 0
+    preskoceno = 0
+
+    for row in rows:
+
+        async with lock(i.guild.id, row["u"]):
+
+            try:
+                m = await i.guild.fetch_member(row["u"])
+
+                e = employee(i.guild.id, row["u"])
+
+                if not e or not i.guild.get_channel(e["channel"] or 0):
+                    preskoceno += 1
+                    continue
+
+                await folder(
+                    i.guild,
+                    m,
+                    e["name"]
+                )
+
+                hotovo += 1
+
+            except discord.NotFound:
+                preskoceno += 1
+
+            except Exception:
+                chyby += 1
+                logging.exception(
+                    "Chyba pri presunu slozky"
+                )
+
+    await respond(
+        i,
+        f"✅ Presunuto: {hotovo}\n"
+        f"⏭️ Preskoceno: {preskoceno}\n"
+        f"❌ Chyby: {chyby}"
+    )
+
+
+
 if __name__ == "__main__":
 
     token = os.getenv(
