@@ -1192,18 +1192,11 @@ absence_views_loaded = False
 
 @bot.listen("on_ready")
 async def absence_startup():
-
     global absence_views_loaded
 
     if not absence_views_loaded:
-
         bot.add_view(AbsencePanelView())
         bot.add_view(AbsenceReviewView())
-
         absence_views_loaded = True
 
         print("Vanilla Manager: Omluvenky aktivní.")
-
-# ==========================================
-# KONEC SYSTEMU OMLUVENEK
-# ==========================================
