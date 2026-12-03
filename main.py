@@ -95,6 +95,7 @@ adb.commit()
 # ==========================================
 
 RATES = {
+    "Manažer": 70000,
     "Vedení Security": 60000,
     "Security": 50000,
     "Zk.security": 45000,
@@ -103,8 +104,7 @@ RATES = {
     "Zk.barman": 40000,
     "DJ": 50000,
     "Pokladník": 30000,
-    "Tanečnice": 80000,
-    "Manažer": 70000
+    "Tanečnice": 80000
 }
 
 POSITIONS = {
@@ -389,13 +389,13 @@ async def folder(g, m, name):
 
     if not ch:
         ch = await g.create_text_channel(
-            f"📁-{m.display_name[:55]}",
+            f"📁-{name[:55]}",
             category=cat,
             topic=f"vanilla:{m.id}",
             overwrites=perms
         )
     else:
-        await ch.edit(overwrites=perms)
+        await ch.edit(name=f"📁-{name[:55]}", overwrites=perms)
 
     write(
         """
@@ -996,10 +996,16 @@ class WorkView(SafeView):
                 f"```/stav ~q~Vanilla Unicorn~n~~p~MAJITEL~w~~n~{e['name']}```"
             )
 
-        if "spolumajitel" in roles or "spolumajitelka" in roles:
+        if "spolumajitelka" in roles:
             return await respond(
                 i,
                 f"```/stav ~q~Vanilla Unicorn~n~~p~SPOLUMAJITELKA~n~~w~{e['name']}```"
+            )
+
+        if "spolumajitel" in roles:
+            return await respond(
+                i,
+                f"```/stav ~q~Vanilla Unicorn~n~~p~SPOLUMAJITEL~n~~w~{e['name']}```"
             )
 
         if "manažer" in roles:
@@ -1124,27 +1130,36 @@ class PayView(SafeView):
 
             if (
                 total != self.previous
-                or e["earned"] - total < self.amount
+                or e["earned"] - total != self.amount
+                or e["started"]
             ):
                 return await respond(
                     i,
                     "Výplata se změnila. Otevři nový přehled."
                 )
-
-            write(
-                """
-                INSERT INTO payments
-                (g,u,amount,reviewer,stamp)
-                VALUES(?,?,?,?,?)
-                """,
-                (
-                    self.g,
-                    self.u,
-                    self.amount,
-                    f"{i.user.display_name} (<@{i.user.id}>)",
-                    int(time.time())
+            with db:
+                db.execute(
+                    """
+                    INSERT INTO payments
+                    (g,u,amount,reviewer,stamp)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        self.g,
+                        self.u,
+                        self.amount,
+                        f"{i.user.display_name} (<@{i.user.id}>)",
+                        int(time.time())
+                    )
                 )
-            )
+
+                db.execute(
+                    """
+                    UPDATE employees SET seconds=0
+                    WHERE g=? AND u=?
+                    """,
+                    (self.g, self.u)
+                )
 
             await refresh(i.guild, self.u)
 
