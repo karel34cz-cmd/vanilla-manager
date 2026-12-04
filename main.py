@@ -4271,25 +4271,27 @@ class IncomeCategoryView(SafeView):
         )
 
 
+
 class IncomeModal(
     discord.ui.Modal,
-    title="Vanilla | Přidat příjem"
+    title="Vanilla | Zapsat obrat"
 ):
 
     amount = discord.ui.TextInput(
-        label="Částka v $",
-        placeholder="Například 150000",
+        label="Částka obratu v $",
+        placeholder="Například 1500000",
         max_length=20,
         required=True
     )
 
     description = discord.ui.TextInput(
-        label="Popis příjmu",
-        placeholder="Například vstupné od zákazníků",
+        label="Poznámka k obratu",
+        placeholder="Nepovinná poznámka",
         style=discord.TextStyle.paragraph,
         max_length=500,
         required=False
     )
+
 
     def __init__(self, category, session_id):
 
@@ -4365,7 +4367,7 @@ class IncomeModal(
             with db:
 
                 before = economy_cash_balance(g)
-                after = before + amount
+                after = before
 
                 transaction_id = db.execute(
                     """
@@ -4408,7 +4410,7 @@ class IncomeModal(
                     (
                         g,
                         "income",
-                        amount,
+                        0,
                         before,
                         after,
                         description,
@@ -4429,7 +4431,7 @@ class IncomeModal(
 
 
         em = discord.Embed(
-            title="💵 VANILLA | NOVÝ PŘÍJEM",
+            title="💵 VANILLA | ZAPSANÝ OBRAT",
             color=0x2ECC71
         )
 
@@ -4440,7 +4442,7 @@ class IncomeModal(
         )
 
         em.add_field(
-            name="💰 Částka",
+            name="💰 Zapsaný obrat",
             value=money(amount),
             inline=True
         )
@@ -4470,13 +4472,13 @@ class IncomeModal(
         )
 
         em.add_field(
-            name="🏦 Kasa před příjmem",
+            name="🏦 Kasa před zápisem",
             value=money(before),
             inline=True
         )
 
         em.add_field(
-            name="🏦 Kasa po příjmu",
+            name="🏦 Kasa po zápisu",
             value=money(after),
             inline=True
         )
@@ -4516,7 +4518,7 @@ class IncomeModal(
 
         await respond(
             i,
-            f"✅ Příjem úspěšně uložen.\n"
+            f"✅ Obrat úspěšně uložen.\n"
             f"💰 Částka: {money(amount)}\n"
             f"📋 Kategorie: {self.category}\n"
             f"🧾 Transakce: #{transaction_id}"
@@ -7417,8 +7419,9 @@ class EconomyView(SafeView):
 
         await economy_close(i)
 
+
     @discord.ui.button(
-        label="PŘIDAT PŘÍJEM",
+        label="ZAPSAT OBRAT",
         emoji="💵",
         style=discord.ButtonStyle.success,
         custom_id="vm:economy:income",
@@ -7426,7 +7429,25 @@ class EconomyView(SafeView):
     )
     async def income(self, i, b):
 
-        await economy_income(i)
+        if not economy_allowed(i):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        session = economy_session(i.guild.id)
+
+        if not session:
+            return await respond(
+                i, "❌ Podnik není otevřený."
+            )
+
+        await i.response.send_modal(
+            IncomeModal(
+                "Obrat za večer",
+                session["id"]
+            )
+        )
+
 
     @discord.ui.button(
         label="PŘIDAT VÝDAJ",
@@ -7987,7 +8008,7 @@ async def economy_confirm_amount(
 
     em = discord.Embed(
         title=(
-            "💵 VANILLA | POTVRZENÍ PŘÍJMU"
+            "💵 VANILLA | POTVRZENÍ OBRATU"
             if income else
             "💸 VANILLA | POTVRZENÍ VÝDAJE"
         ),
@@ -8254,6 +8275,95 @@ class EconomyCashAdjustModal(
             f"🏦 Nový stav: {money(amount)}\n"
             f"📊 Rozdíl: {money(difference)}\n"
             f"📝 Důvod: {reason}"
+        )
+
+
+
+# ==========================================
+# VANILLA | RESET EKONOMIKY 2.1
+# ==========================================
+
+@bot.tree.command(
+    name="reset_ekonomiky",
+    description="Kompletni reset ekonomiky podniku"
+)
+async def reset_ekonomiky(i: discord.Interaction):
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await i.response.send_modal(
+        EconomyFullResetModal()
+    )
+
+
+class EconomyFullResetModal(
+    discord.ui.Modal,
+    title="Reset ekonomiky Vanilla"
+):
+
+    confirmation = discord.ui.TextInput(
+        label="Pro potvrzení napiš RESET",
+        placeholder="RESET",
+        required=True,
+        max_length=10
+    )
+
+    async def on_submit(self, i):
+
+        if not strikes_allowed(i):
+            return await respond(i, "❌ Bez oprávnění.")
+
+        if self.confirmation.value.strip() != "RESET":
+            return await respond(
+                i, "❌ Reset nebyl potvrzen."
+            )
+
+        await defer(i)
+
+        g = i.guild.id
+
+        if economy_session(g):
+            return await respond(
+                i,
+                "❌ Nejdříve uzavři podnik."
+            )
+
+        try:
+
+            with db:
+
+                for table in (
+                    "economy_transactions",
+                    "economy_customers",
+                    "economy_sessions",
+                    "economy_cash_history",
+                    "economy_cash"
+                ):
+
+                    db.execute(
+                        f"DELETE FROM {table} WHERE g=?",
+                        (g,)
+                    )
+
+        except Exception:
+
+            logging.exception("Reset ekonomiky")
+
+            return await respond(
+                i, "❌ Reset ekonomiky selhal."
+            )
+
+        await respond(
+            i,
+            "✅ EKONOMIKA VYNULOVÁNA\n\n"
+            "💵 Obrat: $0\n"
+            "📈 Příjmy: $0\n"
+            "💸 Výdaje: $0\n"
+            "🏦 Firemní kasa: Nenastavena\n"
+            "📊 Statistiky vynulovány\n"
+            "👥 Zaměstnanci a výplaty zachovány\n"
+            "⏱️ Odpracované hodiny zachovány"
         )
 
 
