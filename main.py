@@ -6963,6 +6963,61 @@ async def nastavit_ekonomiku(
 
 
 
+# ==========================================
+# VANILLA | ZALOHA DATABAZE
+# ==========================================
+
+@bot.tree.command(
+    name="zaloha_databaze",
+    description="Vytvori zalohu databazi Vanilla"
+)
+async def zaloha_databaze(i: discord.Interaction):
+
+    if not strikes_allowed(i):
+        return await respond(i, "❌ Pouze vedení.")
+
+    await defer(i)
+
+    try:
+        backup_dir = DATA / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        stamp = datetime.now().strftime(
+            "%Y%m%d_%H%M%S_%f"
+        )
+
+        for source, name in (
+            (db, "vanilla"),
+            (adb, "omluvenky")
+        ):
+            path = backup_dir / f"{name}_{stamp}.db"
+
+            destination = sqlite3.connect(path)
+
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+
+        await respond(
+            i,
+            "✅ ZÁLOHA ÚSPĚŠNĚ VYTVOŘENA\n"
+            "💾 Hlavní databáze\n"
+            "💾 Databáze omluvenek\n"
+            f"📁 Složka: {backup_dir}\n"
+            f"📅 ID zálohy: {stamp}"
+        )
+
+    except Exception:
+        logging.exception("Chyba zalohy databaze")
+
+        await respond(
+            i,
+            "❌ Záloha selhala. Zkontroluj Railway logy."
+        )
+
+
+
 if __name__ == "__main__":
 
     token = os.getenv(
