@@ -6963,57 +6963,77 @@ async def nastavit_ekonomiku(
 
 
 
+
 # ==========================================
-# VANILLA | ZALOHA DATABAZE
+# VANILLA | RESET EKONOMIKY
 # ==========================================
 
 @bot.tree.command(
-    name="zaloha_databaze",
-    description="Vytvori zalohu databazi Vanilla"
+    name="reset_ekonomiky",
+    description="Vynuluje ekonomiku podniku"
 )
-async def zaloha_databaze(i: discord.Interaction):
+async def reset_ekonomiky(i: discord.Interaction):
 
     if not strikes_allowed(i):
         return await respond(i, "❌ Pouze vedení.")
 
-    await defer(i)
+    await i.response.send_modal(EconomyResetModal())
 
-    try:
-        backup_dir = DATA / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
 
-        stamp = datetime.now().strftime(
-            "%Y%m%d_%H%M%S_%f"
-        )
+class EconomyResetModal(
+    discord.ui.Modal,
+    title="Vynulování ekonomiky"
+):
 
-        for source, name in (
-            (db, "vanilla"),
-            (adb, "omluvenky")
-        ):
-            path = backup_dir / f"{name}_{stamp}.db"
+    confirmation = discord.ui.TextInput(
+        label="Pro potvrzení napiš RESET",
+        placeholder="RESET",
+        required=True,
+        max_length=10
+    )
 
-            destination = sqlite3.connect(path)
+    async def on_submit(self, i):
 
-            try:
-                source.backup(destination)
-            finally:
-                destination.close()
+        if not strikes_allowed(i):
+            return await respond(i, "❌ Bez oprávnění.")
+
+        if self.confirmation.value.strip() != "RESET":
+            return await respond(i, "❌ Reset zrušen.")
+
+        await defer(i)
+
+        g = i.guild.id
+
+        if economy_session(g):
+            return await respond(
+                i,
+                "❌ Nejdříve uzavři podnik."
+            )
+
+        try:
+            with db:
+                for table in (
+                    "economy_transactions",
+                    "economy_customers",
+                    "economy_sessions"
+                ):
+                    db.execute(
+                        f"DELETE FROM {table} WHERE g=?",
+                        (g,)
+                    )
+
+        except Exception:
+            logging.exception("Reset ekonomiky")
+            return await respond(i, "❌ Reset selhal.")
 
         await respond(
             i,
-            "✅ ZÁLOHA ÚSPĚŠNĚ VYTVOŘENA\n"
-            "💾 Hlavní databáze\n"
-            "💾 Databáze omluvenek\n"
-            f"📁 Složka: {backup_dir}\n"
-            f"📅 ID zálohy: {stamp}"
-        )
-
-    except Exception:
-        logging.exception("Chyba zalohy databaze")
-
-        await respond(
-            i,
-            "❌ Záloha selhala. Zkontroluj Railway logy."
+            "✅ EKONOMIKA VYNULOVÁNA\n\n"
+            "💵 Obrat: 0 $\n"
+            "📈 Příjmy: 0 $\n"
+            "💸 Výdaje: 0 $\n"
+            "📊 Statistiky: vynulovány\n\n"
+            "👥 Zaměstnanci a výplaty zachovány."
         )
 
 
