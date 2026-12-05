@@ -85,6 +85,31 @@ EXPENSE_CHANNEL = 1578185904084877444
 CLOSING_CHANNEL = 1578185932857806888
 WEEKLY_STATS_CHANNEL = 1578185966877810758
 MONTHLY_STATS_CHANNEL = 1578185991317889106
+
+# ==========================================
+# VANILLA | SHIFT MANAGER
+# ==========================================
+
+SHIFT_ANNOUNCEMENT_CHANNEL = 1578536799943524372
+SHIFT_REGISTRATION_CHANNEL = 1578536828464533746
+SHIFT_ROSTER_CHANNEL = 1578536850035835051
+SHIFT_MANAGEMENT_CHANNEL = 1578536874610262028
+SHIFT_HISTORY_CHANNEL = 1578536893732102215
+
+SHIFT_DEFAULT_CAPACITY = {
+    "Security": 8,
+    "Barman": 3,
+    "Tanečnice": 4,
+    "DJ": 1
+}
+
+SHIFT_CONFIRM_BEFORE = 3600
+SHIFT_CONFIRM_TIMEOUT = 900
+
+SHIFT_OWNER_NAME = "Nico Varle"
+SHIFT_COOWNER_NAME = "Charlotte Blake"
+
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS strikes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,6 +223,156 @@ CREATE TABLE IF NOT EXISTS economy_cash_history (
 """)
 
 db.commit()
+
+
+# ==========================================
+# VANILLA | SHIFT MANAGER DATABASE
+# ==========================================
+
+db.executescript("""
+
+CREATE TABLE IF NOT EXISTS planned_shifts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    g INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    security_capacity INTEGER NOT NULL DEFAULT 8,
+    barman_capacity INTEGER NOT NULL DEFAULT 3,
+    dancer_capacity INTEGER NOT NULL DEFAULT 4,
+    dj_capacity INTEGER NOT NULL DEFAULT 1,
+    announcement_message INTEGER,
+    registration_message INTEGER,
+    roster_message INTEGER,
+    confirmation_sent INTEGER DEFAULT 0,
+    closed_at INTEGER,
+    closed_by INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS shift_registrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id INTEGER NOT NULL,
+    g INTEGER NOT NULL,
+    u INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    position TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'registered',
+    registered_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    confirmation_deadline INTEGER,
+    confirmation_message INTEGER,
+    cancelled_at INTEGER,
+    UNIQUE(shift_id, u)
+);
+
+CREATE TABLE IF NOT EXISTS shift_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id INTEGER NOT NULL,
+    g INTEGER NOT NULL,
+    u INTEGER,
+    action TEXT NOT NULL,
+    description TEXT,
+    created_by INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS shift_registration_index
+ON shift_registrations(shift_id, position, status);
+
+CREATE INDEX IF NOT EXISTS planned_shift_index
+ON planned_shifts(g, status, starts_at);
+
+""")
+
+db.commit()
+
+
+# ==========================================
+# VANILLA | SHIFT DATABASE MIGRATION
+# ==========================================
+
+shift_columns = {
+    row["name"]
+    for row in db.execute(
+        "PRAGMA table_info(planned_shifts)"
+    ).fetchall()
+}
+
+shift_registration_columns = {
+    row["name"]
+    for row in db.execute(
+        "PRAGMA table_info(shift_registrations)"
+    ).fetchall()
+}
+
+with db:
+
+    for column, definition in (
+        ("opening_at", "INTEGER"),
+        ("economy_session_id", "INTEGER"),
+        ("registration_closed", "INTEGER NOT NULL DEFAULT 0"),
+        ("history_message", "INTEGER"),
+        ("thanks_message", "INTEGER"),
+        ("archived_at", "INTEGER")
+    ):
+
+        if column not in shift_columns:
+
+            db.execute(
+                f"ALTER TABLE planned_shifts "
+                f"ADD COLUMN {column} {definition}"
+            )
+
+    for column, definition in (
+        ("attendance_status", "TEXT"),
+        ("attendance_seconds", "INTEGER DEFAULT 0"),
+        ("promoted_at", "INTEGER"),
+        ("confirmation_channel", "INTEGER"),
+        ("confirmation_result", "TEXT"),
+        ("promotion_message", "INTEGER"),
+        ("promotion_channel", "INTEGER")
+
+    ):
+
+        if column not in shift_registration_columns:
+
+            db.execute(
+                f"ALTER TABLE shift_registrations "
+                f"ADD COLUMN {column} {definition}"
+            )
+
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS
+        planned_shift_economy_unique
+        ON planned_shifts(g, economy_session_id)
+        WHERE economy_session_id IS NOT NULL
+    """)
+
+
+
+# ==========================================
+# VANILLA | DOCASNE ZPRAVY SMEN
+# ==========================================
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS shift_temporary_messages (
+    g INTEGER NOT NULL,
+    shift_id INTEGER NOT NULL,
+    u INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(g, message_id)
+)
+""")
+
+db.commit()
+
 
 
 # ==========================================
@@ -2863,6 +3038,53 @@ class Bot(commands.Bot):
         self.add_view(EconomyView())
         self.add_view(EconomyWeeklyView())
         self.add_view(EconomyMonthlyView())
+        self.add_view(ShiftManagementView())
+        
+        for shift in db.execute(
+            """
+            SELECT id, registration_message
+            FROM planned_shifts
+            WHERE g=? AND status='open'
+            AND registration_message IS NOT NULL
+            """,
+            (SERVER_ID,)
+        ).fetchall():
+
+            self.add_view(
+                ShiftRegistrationView(shift["id"]),
+                message_id=shift["registration_message"]
+            )
+
+        for registration in db.execute(
+            """
+            SELECT r.shift_id, r.u,
+                   r.confirmation_message
+            FROM shift_registrations AS r
+            JOIN planned_shifts AS s
+            ON s.id = r.shift_id
+            AND s.g = r.g
+            WHERE r.g=?
+            AND s.status='open'
+            AND r.status='registered'
+            AND r.confirmation_message IS NOT NULL
+            AND r.confirmation_deadline>?
+            """,
+            (
+                SERVER_ID,
+                int(time.time())
+            )
+        ).fetchall():
+
+            self.add_view(
+                ShiftConfirmationView(
+                    registration["shift_id"],
+                    registration["u"]
+                ),
+                message_id=registration[
+                    "confirmation_message"
+                ]
+            )
+
 
         guild = discord.Object(id=SERVER_ID)
 
@@ -4146,6 +4368,7 @@ def economy_session(g):
     )
 
 
+
 async def economy_open(i):
 
     if not economy_allowed(i):
@@ -4161,7 +4384,6 @@ async def economy_open(i):
             "❌ Nejdříve nastav počáteční stav firemní kasy."
         )
 
-
     if economy_session(i.guild.id):
         return await respond(
             i, "⚠️ Podnik je již otevřený."
@@ -4169,29 +4391,153 @@ async def economy_open(i):
 
     now = int(time.time())
 
-    try:
-        session_id = write(
-            """
-            INSERT INTO economy_sessions
-            (g,opened_at,opened_by,status)
-            VALUES(?,?,?,'open')
-            """,
-            (i.guild.id, now, i.user.id)
-        ).lastrowid
+    today = datetime.fromtimestamp(
+        now, ZoneInfo("Europe/Prague")
+    ).date()
 
-    except sqlite3.IntegrityError:
-        db.rollback()
+    rows = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=?
+        AND status='open'
+        AND economy_session_id IS NULL
+        ORDER BY starts_at
+        """,
+        (i.guild.id,)
+    ).fetchall()
+
+    shifts = [
+        row for row in rows
+        if datetime.fromtimestamp(
+            row["starts_at"],
+            ZoneInfo("Europe/Prague")
+        ).date() == today
+    ]
+
+    if not shifts:
+
+        return await economy_open_session(i)
+
+    em = discord.Embed(
+        title="🦄 VANILLA | OTEVŘENÍ PODNIKU",
+        description=(
+            "Vyber dnešní naplánovanou směnu "
+            "nebo otevři podnik bez směny."
+        ),
+        color=COLOR
+    )
+
+    await i.followup.send(
+        embed=em,
+        view=EconomyShiftOpenView(
+            i.user.id,
+            shifts[:25]
+        ),
+        ephemeral=True
+    )
+
+
+async def economy_open_session(i, shift_id=None):
+
+    if not economy_allowed(i):
+        return await respond(
+            i, "❌ Nemáš oprávnění."
+        )
+
+    g = i.guild.id
+    now = int(time.time())
+
+    if not economy_cash_initialized(g):
+        return await respond(
+            i, "❌ Firemní kasa není nastavena."
+        )
+
+    if economy_session(g):
         return await respond(
             i, "⚠️ Podnik je již otevřený."
         )
+
+    shift = None
+
+    if shift_id is not None:
+
+        shift = planned_shift(g, shift_id)
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["economy_session_id"] is not None
+            or datetime.fromtimestamp(
+                shift["starts_at"],
+                ZoneInfo("Europe/Prague")
+            ).date() != datetime.fromtimestamp(
+                now,
+                ZoneInfo("Europe/Prague")
+            ).date()
+        ):
+            return await respond(
+                i, "❌ Směna již není dostupná."
+            )
+
+    try:
+
+        with db:
+
+            session_id = db.execute(
+                """
+                INSERT INTO economy_sessions
+                (g,opened_at,opened_by,status)
+                VALUES(?,?,?,'open')
+                """,
+                (g, now, i.user.id)
+            ).lastrowid
+
+            if shift is not None:
+
+                db.execute(
+                    """
+                    UPDATE planned_shifts
+                    SET economy_session_id=?
+                    WHERE g=? AND id=?
+                    """,
+                    (session_id, g, shift_id)
+                )
+
+                shift_add_history(
+                    g,
+                    shift_id,
+                    "economy_linked",
+                    f"Propojeno s provozem #{session_id}",
+                    created_by=i.user.id
+                )
+
+    except Exception:
+
+        logging.exception(
+            "Otevreni podniku se smenou"
+        )
+
+        return await respond(
+            i, "❌ Podnik se nepodařilo otevřít."
+        )
+
+    shift_name = (
+        shift["title"]
+        if shift is not None
+        else "Bez naplánované směny"
+    )
 
     await respond(
         i,
         f"🟢 Vanilla Unicorn byl otevřen.\n"
         f"📋 Provoz #{session_id}\n"
+        f"📅 Směna: {shift_name}\n"
         f"🕒 Otevřeno: <t:{now}:f>\n"
         f"👤 Otevřel: {i.user.mention}"
     )
+
+
+
 
 
 
@@ -6190,6 +6536,16 @@ class EconomyCloseView(SafeView):
                 )
             )
 
+            if result.rowcount == 1:
+
+                linked_shift = shift_close_from_economy(
+                    g.id,
+                    self.session_id,
+                    now,
+                    i.user.id
+                )
+
+
         if result.rowcount != 1:
             return await respond(
                 i, "❌ Provoz již byl uzavřen."
@@ -6240,6 +6596,23 @@ class EconomyCloseView(SafeView):
             f"📊 Zisk / ztráta: {money(data['profit'])}"
             + warning
         )
+
+        if linked_shift is not None:
+
+            try:
+
+                await shift_send_thanks(
+                    g,
+                    linked_shift
+                )
+
+            except Exception:
+
+                logging.exception(
+                    "Automaticke podekovani po uzaverce"
+                )
+
+
 
     @discord.ui.button(
         label="ZRUŠIT",
@@ -8364,6 +8737,6818 @@ class EconomyFullResetModal(
             "📊 Statistiky vynulovány\n"
             "👥 Zaměstnanci a výplaty zachovány\n"
             "⏱️ Odpracované hodiny zachovány"
+        )
+
+
+
+# ==========================================
+# VANILLA | SHIFT MANAGER HELPERS
+# ==========================================
+
+SHIFT_ROLE_GROUPS = {
+    "Security": {
+        "vedení security",
+        "security",
+        "zk.security"
+    },
+    "Barman": {
+        "hlavní barman",
+        "hl.barman",
+        "barman",
+        "zk.barman"
+    },
+    "Tanečnice": {
+        "tanečnice"
+    },
+    "DJ": {
+        "dj"
+    }
+}
+
+SHIFT_CAPACITY_COLUMNS = {
+    "Security": "security_capacity",
+    "Barman": "barman_capacity",
+    "Tanečnice": "dancer_capacity",
+    "DJ": "dj_capacity"
+}
+
+SHIFT_ROLE_EMOJIS = {
+    "Security": "🛡️",
+    "Barman": "🍸",
+    "Tanečnice": "💃",
+    "DJ": "🎧"
+}
+
+shift_locks = {}
+
+
+def planned_shift_lock(g, shift_id):
+
+    return shift_locks.setdefault(
+        (g, shift_id),
+        asyncio.Lock()
+    )
+
+
+def shift_management_allowed(i):
+
+    return (
+        i.guild is not None
+        and i.guild.id == SERVER_ID
+        and isinstance(i.user, discord.Member)
+        and owner(i.user)
+    )
+
+
+def shift_employee_groups(m):
+
+    if not isinstance(m, discord.Member):
+        return []
+
+    if not employee(m.guild.id, m.id):
+        return []
+
+    names = {
+        r.name.casefold()
+        for r in m.roles
+    }
+
+    if "vanilla tým" not in names:
+        return []
+
+    return [
+        group
+        for group, roles in SHIFT_ROLE_GROUPS.items()
+        if names & roles
+    ]
+
+
+def planned_shift(g, shift_id):
+
+    return one(
+        "SELECT * FROM planned_shifts "
+        "WHERE g=? AND id=?",
+        (g, shift_id)
+    )
+
+
+def shift_capacity(shift, group):
+
+    column = SHIFT_CAPACITY_COLUMNS.get(group)
+
+    if not column:
+        return 0
+
+    return int(shift[column])
+
+
+def shift_registrations(g, shift_id):
+
+    return db.execute(
+        """
+        SELECT * FROM shift_registrations
+        WHERE g=? AND shift_id=?
+        ORDER BY registered_at ASC, id ASC
+        """,
+        (g, shift_id)
+    ).fetchall()
+
+
+def shift_employee_registration(g, shift_id, u):
+
+    return one(
+        """
+        SELECT * FROM shift_registrations
+        WHERE g=? AND shift_id=? AND u=?
+        """,
+        (g, shift_id, u)
+    )
+
+
+def shift_has_absence(u, timestamp):
+
+    day = datetime.fromtimestamp(
+        timestamp,
+        ZoneInfo("Europe/Prague")
+    ).date()
+
+    rows = adb.execute(
+        """
+        SELECT date_from, date_to
+        FROM omluvenky
+        WHERE user_id=? AND status='approved'
+        """,
+        (u,)
+    ).fetchall()
+
+    for row in rows:
+
+        try:
+
+            start = datetime.strptime(
+                row["date_from"],
+                "%d.%m.%Y"
+            ).date()
+
+            end = datetime.strptime(
+                row["date_to"],
+                "%d.%m.%Y"
+            ).date()
+
+            if start <= day <= end:
+                return True
+
+        except (ValueError, TypeError):
+            continue
+
+    return False
+
+
+def shift_add_history(
+    g,
+    shift_id,
+    action,
+    description=None,
+    u=None,
+    created_by=None
+):
+
+    return db.execute(
+        """
+        INSERT INTO shift_history
+        (shift_id,g,u,action,description,
+        created_by,created_at)
+        VALUES(?,?,?,?,?,?,?)
+        """,
+        (
+            shift_id,
+            g,
+            u,
+            action,
+            description,
+            created_by,
+            int(time.time())
+        )
+    )
+
+
+
+# ==========================================
+# VANILLA | SHIFT MANAGEMENT PANEL
+# ==========================================
+
+def shift_management_embed(g):
+
+    active = one(
+        """
+        SELECT COUNT(*) AS n
+        FROM planned_shifts
+        WHERE g=? AND status='open'
+        """,
+        (g,)
+    )["n"]
+
+    registered = one(
+        """
+        SELECT COUNT(*) AS n
+        FROM shift_registrations r
+        JOIN planned_shifts s
+        ON s.id=r.shift_id AND s.g=r.g
+        WHERE r.g=?
+        AND s.status='open'
+        AND r.status IN ('registered', 'confirmed')
+        """,
+        (g,)
+    )["n"]
+
+    em = discord.Embed(
+        title="📅 VANILLA UNICORN | SHIFT MANAGER",
+        description=(
+            "Vítej v systému plánování směn.\n\n"
+            "Pomocí tlačítek níže můžeš spravovat "
+            "směny a jejich zaměstnance."
+        ),
+        color=COLOR
+    )
+
+    em.add_field(
+        name="📅 Aktivní směny",
+        value=str(active),
+        inline=True
+    )
+
+    em.add_field(
+        name="👥 Přihlášení zaměstnanci",
+        value=str(registered),
+        inline=True
+    )
+
+    em.add_field(
+        name="📋 Výchozí kapacita směny",
+        value=(
+            "🛡️ Security: **8**\n"
+            "🍸 Barmani: **3**\n"
+            "💃 Tanečnice: **4**\n"
+            "🎧 DJ: **1**\n\n"
+            "Celková kapacita: **16 zaměstnanců**"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="⏰ Potvrzení účasti",
+        value=(
+            "60 minut před příchodem.\n"
+            "15 minut na potvrzení účasti."
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Shift Manager 1.0"
+    )
+
+    return em
+
+
+
+# ==========================================
+# VANILLA | SHIFT MANAGEMENT BUTTONS
+# ==========================================
+
+def shift_management_read_allowed(i):
+
+    return (
+        i.guild is not None
+        and i.guild.id == SERVER_ID
+        and isinstance(i.user, discord.Member)
+        and (
+            owner(i.user)
+            or any(
+                r.name.casefold() == "manažer"
+                for r in i.user.roles
+            )
+        )
+    )
+
+
+class ShiftManagementView(SafeView):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def pending_action(self, i, read_only=False):
+
+        allowed = (
+            shift_management_read_allowed(i)
+            if read_only
+            else shift_management_allowed(i)
+        )
+
+        if not allowed:
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění k této akci."
+            )
+
+        await respond(
+            i,
+            "⚙️ Tato funkce se připravuje."
+        )
+
+    @discord.ui.button(
+        label="VYTVOŘIT SMĚNU",
+        emoji="➕",
+        style=discord.ButtonStyle.success,
+        custom_id="vm:shift:management:create",
+        row=0
+    )
+    async def create(self, i, b):
+
+        if not shift_management_allowed(i):
+            return await respond(
+                i,
+                "❌ Pouze majitel a spolumajitel."
+            )
+
+        await i.response.send_modal(
+            ShiftCreateModal()
+        )
+
+    @discord.ui.button(
+        label="PŘEHLED SMĚN",
+        emoji="📋",
+        style=discord.ButtonStyle.primary,
+        custom_id="vm:shift:management:overview",
+        row=0
+    )
+    async def overview(self, i, b):
+        await shift_management_overview(i)
+
+    @discord.ui.button(
+        label="UPRAVIT SMĚNU",
+        emoji="⚙️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:shift:management:edit",
+        row=1
+    )
+    async def edit_shift(self, i, b):
+        await shift_management_edit(i)
+
+    @discord.ui.button(
+        label="SPRÁVA ZAMĚSTNANCŮ",
+        emoji="👥",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:shift:management:employees",
+        row=1
+    )
+    async def employees(self, i, b):
+        await shift_management_employees(i)
+
+
+    @discord.ui.button(
+        label="UZAVŘÍT PŘIHLAŠOVÁNÍ",
+        emoji="🔒",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:shift:management:lock",
+        row=2
+    )
+    async def close_registration(self, i, b):
+        await shift_management_registration(i)
+
+    @discord.ui.button(
+        label="ZRUŠIT SMĚNU",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        custom_id="vm:shift:management:cancel",
+        row=2
+    )
+    async def cancel_shift(self, i, b):
+        await shift_management_cancel(i)
+
+
+    @discord.ui.button(
+        label="HISTORIE SMĚN",
+        emoji="📁",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:shift:management:history",
+        row=3
+    )
+    async def history(self, i, b):
+        await shift_management_history(i)
+
+
+    @discord.ui.button(
+        label="AKTUALIZOVAT PANEL",
+        emoji="🔄",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vm:shift:management:refresh",
+        row=3
+    )
+    async def refresh_panel(self, i, b):
+
+        if not shift_management_allowed(i):
+            return await respond(
+                i, "❌ Pouze majitel a spolumajitel."
+            )
+
+        await defer(i)
+
+        await i.message.edit(
+            embed=shift_management_embed(i.guild.id),
+            view=ShiftManagementView()
+        )
+
+        await respond(
+            i, "✅ Panel směn byl aktualizován."
+        )
+
+
+
+# ==========================================
+# VANILLA | NASTAVENI PANELU SMEN
+# ==========================================
+
+@bot.tree.command(
+    name="nastavit_smeny",
+    description="Vytvoří nebo aktualizuje panel směn"
+)
+async def nastavit_smeny(i: discord.Interaction):
+
+    if not shift_management_allowed(i):
+
+        return await respond(
+            i,
+            "❌ Pouze majitel a spolumajitel."
+        )
+
+    await defer(i)
+
+    ch = i.guild.get_channel(
+        SHIFT_MANAGEMENT_CHANNEL
+    )
+
+    if not isinstance(ch, discord.TextChannel):
+
+        return await respond(
+            i,
+            "❌ Kanál správy směn nebyl nalezen."
+        )
+
+    try:
+
+        msg = await economy_find_panel(
+            ch,
+            "vm:shift:management:create"
+        )
+
+        em = shift_management_embed(i.guild.id)
+
+        if msg:
+
+            await msg.edit(
+                embed=em,
+                view=ShiftManagementView()
+            )
+
+        else:
+
+            msg = await ch.send(
+                embed=em,
+                view=ShiftManagementView()
+            )
+
+        await respond(
+            i,
+            f"✅ Panel směn byl nastaven v {ch.mention}."
+        )
+
+    except discord.HTTPException:
+
+        logging.exception(
+            "Nastaveni panelu smen"
+        )
+
+        await respond(
+            i,
+            "❌ Panel směn se nepodařilo nastavit. "
+            "Zkontroluj oprávnění bota."
+        )
+
+
+
+# ==========================================
+# VANILLA | VYTVORENI SMENY
+# ==========================================
+
+class ShiftCreateModal(
+    discord.ui.Modal,
+    title="Vanilla | Vytvoření směny"
+):
+
+    shift_title = discord.ui.TextInput(
+        label="Název směny",
+        default="Vanilla Open",
+        max_length=80
+    )
+
+    shift_date = discord.ui.TextInput(
+        label="Datum směny",
+        placeholder="DD.MM.RRRR",
+        max_length=10
+    )
+
+    arrival = discord.ui.TextInput(
+        label="Čas příchodu zaměstnanců",
+        placeholder="18:00",
+        max_length=5
+    )
+
+    opening = discord.ui.TextInput(
+        label="Čas otevření podniku",
+        placeholder="19:00",
+        max_length=5
+    )
+
+    notes = discord.ui.TextInput(
+        label="Poznámka pro zaměstnance",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=1000
+    )
+
+    async def on_submit(self, i):
+
+        if not shift_management_allowed(i):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        tz = ZoneInfo("Europe/Prague")
+
+        try:
+
+            day = self.shift_date.value.strip()
+
+            arrival = datetime.strptime(
+                f"{day} {self.arrival.value.strip()}",
+                "%d.%m.%Y %H:%M"
+            ).replace(tzinfo=tz)
+
+            opening = datetime.strptime(
+                f"{day} {self.opening.value.strip()}",
+                "%d.%m.%Y %H:%M"
+            ).replace(tzinfo=tz)
+
+        except ValueError:
+
+            return await respond(
+                i,
+                "❌ Neplatné datum nebo čas. "
+                "Použij DD.MM.RRRR a HH:MM."
+            )
+
+        if arrival.timestamp() <= time.time():
+
+            return await respond(
+                i,
+                "❌ Směna musí být v budoucnosti."
+            )
+
+        if opening < arrival:
+
+            return await respond(
+                i,
+                "❌ Otevření nesmí být před příchodem."
+            )
+
+        title = self.shift_title.value.strip()
+
+        if not title:
+
+            return await respond(
+                i,
+                "❌ Zadej název směny."
+            )
+
+        data = {
+            "title": title,
+            "description": self.notes.value.strip(),
+            "starts_at": int(arrival.timestamp()),
+            "opening_at": int(opening.timestamp())
+        }
+
+        em = discord.Embed(
+            title="📅 VANILLA | NOVÁ SMĚNA",
+            description=f"**{title}**",
+            color=COLOR
+        )
+
+        em.add_field(
+            name="📅 Datum a příchod",
+            value=f"<t:{data['starts_at']}:f>",
+            inline=False
+        )
+
+        em.add_field(
+            name="🚪 Otevření podniku",
+            value=f"<t:{data['opening_at']}:t>",
+            inline=False
+        )
+
+        em.add_field(
+            name="📝 Poznámka",
+            value=data["description"] or "Bez poznámky",
+            inline=False
+        )
+
+        await i.response.send_message(
+            embed=em,
+            view=ShiftCapacityStartView(
+                i.user.id,
+                data
+            ),
+            ephemeral=True
+        )
+
+
+
+# ==========================================
+# VANILLA | KAPACITA SMENY
+# ==========================================
+
+class ShiftCapacityStartView(SafeView):
+
+    def __init__(self, u, data):
+
+        super().__init__(timeout=300)
+
+        self.u = u
+        self.data = data
+
+    @discord.ui.button(
+        label="NASTAVIT KAPACITU",
+        emoji="👥",
+        style=discord.ButtonStyle.primary
+    )
+    async def capacity(self, i, b):
+
+        if (
+            i.user.id != self.u
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        await i.response.send_modal(
+            ShiftCapacityModal(
+                self.u,
+                self.data
+            )
+        )
+
+    @discord.ui.button(
+        label="ZRUŠIT",
+        emoji="❌",
+        style=discord.ButtonStyle.danger
+    )
+    async def cancel(self, i, b):
+
+        if (
+            i.user.id != self.u
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        await i.response.edit_message(
+            content="❌ Vytváření směny zrušeno.",
+            embed=None,
+            view=None
+        )
+
+        self.stop()
+
+
+class ShiftCapacityModal(
+    discord.ui.Modal,
+    title="Vanilla | Kapacita směny"
+):
+
+    security = discord.ui.TextInput(
+        label="Počet Security",
+        default=str(SHIFT_DEFAULT_CAPACITY["Security"]),
+        max_length=2
+    )
+
+    barman = discord.ui.TextInput(
+        label="Počet barmanů",
+        default=str(SHIFT_DEFAULT_CAPACITY["Barman"]),
+        max_length=2
+    )
+
+    dancer = discord.ui.TextInput(
+        label="Počet tanečnic",
+        default=str(SHIFT_DEFAULT_CAPACITY["Tanečnice"]),
+        max_length=2
+    )
+
+    dj = discord.ui.TextInput(
+        label="Počet DJ",
+        default=str(SHIFT_DEFAULT_CAPACITY["DJ"]),
+        max_length=2
+    )
+
+    def __init__(self, u, data):
+
+        super().__init__()
+
+        self.u = u
+        self.data = data
+
+    async def on_submit(self, i):
+
+        if (
+            i.user.id != self.u
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        try:
+
+            capacities = {
+                "security_capacity": int(
+                    self.security.value.strip()
+                ),
+                "barman_capacity": int(
+                    self.barman.value.strip()
+                ),
+                "dancer_capacity": int(
+                    self.dancer.value.strip()
+                ),
+                "dj_capacity": int(
+                    self.dj.value.strip()
+                )
+            }
+
+            if any(
+                n < 0 or n > 50
+                for n in capacities.values()
+            ):
+                raise ValueError()
+
+            if sum(capacities.values()) == 0:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i,
+                "❌ Kapacita musí být číslo od 0 do 50. "
+                "Alespoň jedna pozice musí být obsazena."
+            )
+
+        if self.data["starts_at"] <= time.time():
+
+            return await respond(
+                i,
+                "❌ Čas příchodu již uplynul."
+            )
+
+        data = {
+            **self.data,
+            **capacities
+        }
+
+        em = discord.Embed(
+            title="📅 VANILLA | POTVRZENÍ SMĚNY",
+            description=f"**{data['title']}**",
+            color=COLOR
+        )
+
+        em.add_field(
+            name="📅 Datum a příchod",
+            value=f"<t:{data['starts_at']}:f>",
+            inline=False
+        )
+
+        em.add_field(
+            name="🚪 Otevření podniku",
+            value=f"<t:{data['opening_at']}:t>",
+            inline=False
+        )
+
+        em.add_field(
+            name="🛡️ Security",
+            value=str(data["security_capacity"])
+        )
+
+        em.add_field(
+            name="🍸 Barmani",
+            value=str(data["barman_capacity"])
+        )
+
+        em.add_field(
+            name="💃 Tanečnice",
+            value=str(data["dancer_capacity"])
+        )
+
+        em.add_field(
+            name="🎧 DJ",
+            value=str(data["dj_capacity"])
+        )
+
+        em.add_field(
+            name="👥 Celková kapacita",
+            value=str(sum(capacities.values()))
+        )
+
+        em.add_field(
+            name="📝 Poznámka",
+            value=data["description"] or "Bez poznámky",
+            inline=False
+        )
+
+        em.set_footer(
+            text="Vanilla Unicorn | Shift Manager"
+        )
+
+        await i.response.send_message(
+            embed=em,
+            view=ShiftCreateConfirmView(
+                self.u,
+                data
+            ),
+            ephemeral=True
+        )
+
+
+
+# ==========================================
+# VANILLA | POTVRZENI VYTVORENI SMENY
+# ==========================================
+
+class ShiftCreateConfirmView(SafeView):
+
+    def __init__(self, u, data):
+
+        super().__init__(timeout=300)
+
+        self.u = u
+        self.data = data
+        self.finished = False
+
+    @discord.ui.button(
+        label="VYTVOŘIT SMĚNU",
+        emoji="✅",
+        style=discord.ButtonStyle.success
+    )
+    async def confirm(self, i, b):
+
+        if (
+            i.user.id != self.u
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        if self.finished:
+
+            return await respond(
+                i,
+                "⚠️ Tento formulář již byl vyřízen."
+            )
+
+        self.finished = True
+
+        await defer(i)
+
+        now = int(time.time())
+
+        if self.data["starts_at"] <= now:
+
+            self.stop()
+
+            return await respond(
+                i,
+                "❌ Čas příchodu již uplynul."
+            )
+
+        data = self.data
+
+        try:
+
+            with db:
+
+                shift_id = db.execute(
+                    """
+                    INSERT INTO planned_shifts
+                    (
+                        g,
+                        title,
+                        description,
+                        starts_at,
+                        opening_at,
+                        created_by,
+                        created_at,
+                        status,
+                        security_capacity,
+                        barman_capacity,
+                        dancer_capacity,
+                        dj_capacity
+                    )
+                    VALUES(
+                        ?,?,?,?,?,?,?,
+                        'open',?,?,?,?
+                    )
+                    """,
+                    (
+                        i.guild.id,
+                        data["title"],
+                        data["description"],
+                        data["starts_at"],
+                        data["opening_at"],
+                        i.user.id,
+                        now,
+                        data["security_capacity"],
+                        data["barman_capacity"],
+                        data["dancer_capacity"],
+                        data["dj_capacity"]
+                    )
+                ).lastrowid
+
+                shift_add_history(
+                    i.guild.id,
+                    shift_id,
+                    "created",
+                    "Směna byla vytvořena.",
+                    created_by=i.user.id
+                )
+
+        except Exception:
+
+            self.finished = False
+
+            logging.exception(
+                "Vytvoreni planovane smeny"
+            )
+
+            return await respond(
+                i,
+                "❌ Směnu se nepodařilo uložit."
+            )
+
+        self.stop()
+
+        em = discord.Embed(
+            title="✅ VANILLA | SMĚNA VYTVOŘENA",
+            description=(
+                f"**{data['title']}**\n\n"
+                "Směna byla úspěšně uložena "
+                "do databáze."
+            ),
+            color=0x2ECC71
+        )
+
+        em.add_field(
+            name="🆔 ID směny",
+            value=f"#{shift_id}"
+        )
+
+        em.add_field(
+            name="📅 Příchod zaměstnanců",
+            value=f"<t:{data['starts_at']}:f>",
+            inline=False
+        )
+
+        em.add_field(
+            name="🚪 Otevření podniku",
+            value=f"<t:{data['opening_at']}:t>",
+            inline=False
+        )
+
+        em.add_field(
+            name="👑 Vytvořil",
+            value=i.user.mention
+        )
+
+        em.set_footer(
+            text="Vanilla Unicorn | Shift Manager"
+        )
+
+        try:
+
+            await i.message.edit(
+                embed=em,
+                view=None
+            )
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Aktualizace potvrzeni smeny"
+            )
+
+
+        try:
+
+            published = await shift_publish(
+                i.guild,
+                shift_id
+            )
+
+        except Exception:
+
+            published = False
+
+            logging.exception(
+                "Automaticke zverejneni smeny"
+            )
+
+        if published:
+
+            await respond(
+                i,
+                f"✅ Směna #{shift_id} byla vytvořena "
+                "a úspěšně zveřejněna ve všech kanálech."
+            )
+
+        else:
+
+            await respond(
+                i,
+                f"⚠️ Směna #{shift_id} byla uložena, "
+                "ale některé panely se nepodařilo zveřejnit. "
+                "Zkontroluj Railway logy."
+            )
+
+
+    @discord.ui.button(
+        label="ZRUŠIT",
+        emoji="❌",
+        style=discord.ButtonStyle.danger
+    )
+    async def cancel(self, i, b):
+
+        if (
+            i.user.id != self.u
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+        if self.finished:
+
+            return await respond(
+                i,
+                "⚠️ Formulář již byl vyřízen."
+            )
+
+        self.finished = True
+        self.stop()
+
+        await i.response.edit_message(
+            content="❌ Vytváření směny zrušeno.",
+            embed=None,
+            view=None
+        )
+
+
+
+# ==========================================
+# VANILLA | REGISTRACE NA SMENY
+# ==========================================
+
+async def shift_register(i, shift_id, group):
+
+    await defer(i)
+
+    if (
+        i.guild is None
+        or i.guild.id != SERVER_ID
+        or not isinstance(i.user, discord.Member)
+    ):
+        return await respond(
+            i,
+            "❌ Nemáš oprávnění."
+        )
+
+    g = i.guild.id
+    u = i.user.id
+
+    async with planned_shift_lock(g, shift_id):
+
+        shift = planned_shift(g, shift_id)
+
+        if not shift or shift["status"] != "open":
+
+            return await respond(
+                i,
+                "❌ Tato směna již není dostupná."
+            )
+
+        if shift["registration_closed"]:
+
+            return await respond(
+                i,
+                "🔒 Přihlašování bylo uzavřeno."
+            )
+
+        now = int(time.time())
+
+        if now >= shift["starts_at"]:
+
+            return await respond(
+                i,
+                "❌ Čas příchodu již nastal."
+            )
+
+        if group not in shift_employee_groups(i.user):
+
+            return await respond(
+                i,
+                "❌ Nemáš odpovídající pracovní roli."
+            )
+
+        if shift_has_absence(u, shift["starts_at"]):
+
+            return await respond(
+                i,
+                "❌ Na tento den máš schválenou omluvenku."
+            )
+
+        existing = shift_employee_registration(
+            g,
+            shift_id,
+            u
+        )
+
+        if existing and existing["status"] in (
+            "registered",
+            "confirmed",
+            "reserve"
+        ):
+
+            return await respond(
+                i,
+                "⚠️ Na tuto směnu již jsi přihlášen."
+            )
+
+        capacity = shift_capacity(shift, group)
+
+        if capacity <= 0:
+
+            return await respond(
+                i,
+                "❌ Tato pozice není pro směnu otevřena."
+            )
+
+        occupied = one(
+            """
+            SELECT COUNT(*) AS n
+            FROM shift_registrations
+            WHERE g=? AND shift_id=?
+            AND position=?
+            AND status IN ('registered','confirmed')
+            """,
+            (g, shift_id, group)
+        )["n"]
+
+        status = (
+            "registered"
+            if occupied < capacity
+            else "reserve"
+        )
+
+        e = employee(g, u)
+
+        if not e:
+
+            return await respond(
+                i,
+                "❌ Nemáš zaměstnaneckou složku."
+            )
+
+        try:
+
+            with db:
+
+                db.execute(
+                    """
+                    INSERT INTO shift_registrations
+                    (
+                        shift_id,g,u,name,
+                        position,status,registered_at
+                    )
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(shift_id,u)
+                    DO UPDATE SET
+                        name=excluded.name,
+                        position=excluded.position,
+                        status=excluded.status,
+                        registered_at=excluded.registered_at,
+                        confirmed_at=NULL,
+                        confirmation_deadline=NULL,
+                        confirmation_message=NULL,
+                        confirmation_channel=NULL,
+                        confirmation_result=NULL,
+                        cancelled_at=NULL,
+                        promoted_at=NULL,
+                        promotion_message=NULL,
+                        promotion_channel=NULL,
+
+                        attendance_status=NULL,
+                        attendance_seconds=0
+                    """,
+                    (
+                        shift_id,
+                        g,
+                        u,
+                        e["name"],
+                        group,
+                        status,
+                        now
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    shift_id,
+                    status,
+                    f"Registrace na pozici {group}",
+                    u=u,
+                    created_by=u
+                )
+
+        except Exception:
+
+            logging.exception(
+                "Registrace na planovanou smenu"
+            )
+
+            return await respond(
+                i,
+                "❌ Registraci se nepodařilo uložit."
+            )
+
+        if status == "reserve":
+
+            reserves = [
+                r for r in shift_registrations(g, shift_id)
+                if r["position"] == group
+                and r["status"] == "reserve"
+            ]
+
+            number = next(
+                n for n, r in enumerate(reserves, 1)
+                if r["u"] == u
+            )
+
+            message = (
+                "🟠 **PŘIHLÁŠEN JAKO NÁHRADNÍK**\n\n"
+                f"📅 Směna: {shift['title']}\n"
+                f"💼 Pozice: {group}\n"
+                f"📋 Pořadí náhradníka: #{number}\n"
+                f"🕒 Příchod: <t:{shift['starts_at']}:f>"
+            )
+
+        else:
+
+            message = (
+                "✅ **ÚSPĚŠNĚ PŘIHLÁŠEN NA SMĚNU**\n\n"
+                f"📅 Směna: {shift['title']}\n"
+                f"💼 Pozice: {group}\n"
+                f"🕒 Příchod: <t:{shift['starts_at']}:f>\n"
+                f"🚪 Otevření: <t:{shift['opening_at']}:t>"
+            )
+
+    await respond(i, message)
+
+    try:
+        await shift_publish(i.guild, shift_id)
+
+    except Exception:
+        logging.exception(
+            "Aktualizace rozpisu po prihlaseni"
+        )
+
+
+
+# ==========================================
+# VANILLA | ODHLASENI ZE SMENY
+# ==========================================
+
+async def shift_unregister(i, shift_id):
+
+    await defer(i)
+
+    if (
+        i.guild is None
+        or i.guild.id != SERVER_ID
+        or not isinstance(i.user, discord.Member)
+    ):
+        return await respond(
+            i,
+            "❌ Nemáš oprávnění."
+        )
+
+    g = i.guild.id
+    u = i.user.id
+
+    async with planned_shift_lock(g, shift_id):
+
+        shift = planned_shift(g, shift_id)
+
+        if not shift or shift["status"] != "open":
+
+            return await respond(
+                i,
+                "❌ Tato směna již není dostupná."
+            )
+
+        now = int(time.time())
+
+        if now >= shift["starts_at"]:
+
+            return await respond(
+                i,
+                "❌ Směna již začala. Kontaktuj vedení."
+            )
+
+        registration = shift_employee_registration(
+            g,
+            shift_id,
+            u
+        )
+
+        if not registration or registration["status"] not in (
+            "registered",
+            "confirmed",
+            "reserve"
+        ):
+
+            return await respond(
+                i,
+                "⚠️ Na tuto směnu nejsi přihlášen."
+            )
+
+        previous_status = registration["status"]
+        group = registration["position"]
+
+        try:
+
+            with db:
+
+                db.execute(
+                    """
+                    UPDATE shift_registrations
+                    SET status='cancelled',
+                        cancelled_at=?,
+                        confirmation_deadline=NULL,
+                        confirmation_result='withdrawn'
+                    WHERE g=? AND shift_id=? AND u=?
+                    """,
+                    (
+                        now,
+                        g,
+                        shift_id,
+                        u
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    shift_id,
+                    "cancelled",
+                    (
+                        f"Odhlášení z pozice {group}. "
+                        f"Původní stav: {previous_status}"
+                    ),
+                    u=u,
+                    created_by=u
+                )
+
+                promoted = shift_promote_reserves(
+                    i.guild,
+                    shift_id,
+                    group
+                )
+
+
+        except Exception:
+
+            logging.exception(
+                "Odhlaseni z planovane smeny"
+            )
+
+            return await respond(
+                i,
+                "❌ Odhlášení se nepodařilo uložit."
+            )
+
+        message = (
+            "✅ **ÚSPĚŠNĚ ODHLÁŠENO ZE SMĚNY**\n\n"
+            f"📅 Směna: {shift['title']}\n"
+            f"💼 Pozice: {group}\n"
+            f"🕒 Příchod: <t:{shift['starts_at']}:f>\n\n"
+            "Tvoje registrace byla zrušena."
+        )
+
+
+    await respond(i, message)
+
+    if promoted:
+        await shift_notify_promoted(
+            i.guild,
+            shift_id,
+            promoted
+        )
+
+    try:
+        await shift_publish(i.guild, shift_id)
+
+    except Exception:
+        logging.exception(
+            "Aktualizace rozpisu po odhlaseni"
+        )
+
+
+
+
+# ==========================================
+# VANILLA | MOJE REGISTRACE NA SMENU
+# ==========================================
+
+async def shift_my_registration(i, shift_id):
+
+    await defer(i)
+
+    if (
+        i.guild is None
+        or i.guild.id != SERVER_ID
+        or not isinstance(i.user, discord.Member)
+    ):
+        return await respond(
+            i,
+            "❌ Nemáš oprávnění."
+        )
+
+    g = i.guild.id
+    u = i.user.id
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift:
+        return await respond(
+            i,
+            "❌ Směna nebyla nalezena."
+        )
+
+    registration = shift_employee_registration(
+        g,
+        shift_id,
+        u
+    )
+
+    if not registration:
+        return await respond(
+            i,
+            "⚠️ Na tuto směnu nejsi přihlášen."
+        )
+
+    status = registration["status"]
+
+    labels = {
+        "registered": "🟢 Přihlášen",
+        "confirmed": "✅ Účast potvrzena",
+        "reserve": "🟠 Náhradník",
+        "cancelled": "🔴 Odhlášen",
+        "declined": "❌ Účast odmítnuta",
+        "expired": "⏰ Účast nepotvrzena"
+    }
+
+    em = discord.Embed(
+        title="📋 VANILLA | MOJE REGISTRACE",
+        color=COLOR
+    )
+
+    em.add_field(
+        name="👤 Zaměstnanec",
+        value=registration["name"],
+        inline=False
+    )
+
+    em.add_field(
+        name="📅 Směna",
+        value=shift["title"],
+        inline=False
+    )
+
+    em.add_field(
+        name="💼 Pozice",
+        value=registration["position"]
+    )
+
+    em.add_field(
+        name="📌 Stav registrace",
+        value=labels.get(status, status)
+    )
+
+    em.add_field(
+        name="🕒 Plánovaný příchod",
+        value=f"<t:{shift['starts_at']}:f>",
+        inline=False
+    )
+
+    if shift["opening_at"]:
+
+        em.add_field(
+            name="🚪 Otevření podniku",
+            value=f"<t:{shift['opening_at']}:f>",
+            inline=False
+        )
+
+    if status == "reserve":
+
+        reserves = [
+            r for r in shift_registrations(g, shift_id)
+            if r["position"] == registration["position"]
+            and r["status"] == "reserve"
+        ]
+
+        number = next(
+            (
+                n for n, r in enumerate(reserves, 1)
+                if r["u"] == u
+            ),
+            None
+        )
+
+        if number is not None:
+
+            em.add_field(
+                name="📋 Pořadí náhradníka",
+                value=f"#{number}",
+                inline=False
+            )
+
+    if registration["confirmed_at"]:
+
+        em.add_field(
+            name="✅ Potvrzeno",
+            value=(
+                f"<t:{registration['confirmed_at']}:f>"
+            ),
+            inline=False
+        )
+
+    if (
+        status == "registered"
+        and registration["confirmation_deadline"]
+    ):
+
+        em.add_field(
+            name="⏰ Potvrď účast do",
+            value=(
+                f"<t:{registration['confirmation_deadline']}:R>"
+            ),
+            inline=False
+        )
+
+    if shift["status"] != "open":
+
+        em.add_field(
+            name="🔒 Stav směny",
+            value="Směna již není aktivní.",
+            inline=False
+        )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Směna #{shift_id}"
+    )
+
+    await i.followup.send(
+        embed=em,
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | SHIFT REGISTRATION VIEW
+# ==========================================
+
+
+class ShiftRegistrationView(SafeView):
+
+    def __init__(self, shift_id):
+
+        super().__init__(timeout=None)
+
+        self.shift_id = int(shift_id)
+
+        positions = [
+            ("SECURITY", "Security", "🛡️"),
+            ("BARMAN", "Barman", "🍸"),
+            ("TANEČNICE", "Tanečnice", "💃"),
+            ("DJ", "DJ", "🎧")
+        ]
+
+        for index, (label, group, emoji) in enumerate(positions):
+
+            button = discord.ui.Button(
+                label=label,
+                emoji=emoji,
+                style=discord.ButtonStyle.success,
+                custom_id=(
+                    f"vm:shift:{self.shift_id}:join:{group}"
+                ),
+                row=index // 2
+            )
+
+            async def join_callback(i, group=group):
+
+                await shift_register(
+                    i,
+                    self.shift_id,
+                    group
+                )
+
+            button.callback = join_callback
+
+            self.add_item(button)
+
+        leave_button = discord.ui.Button(
+            label="ODHLÁSIT SE ZE SMĚNY",
+            emoji="❌",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"vm:shift:{self.shift_id}:leave",
+            row=2
+        )
+
+        leave_button.callback = self.leave
+
+        self.add_item(leave_button)
+
+        info_button = discord.ui.Button(
+            label="MOJE REGISTRACE",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"vm:shift:{self.shift_id}:info",
+            row=3
+        )
+
+        info_button.callback = self.info
+
+        self.add_item(info_button)
+
+        roster_button = discord.ui.Button(
+            label="KDO BUDE NA SMĚNĚ",
+            emoji="👥",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"vm:shift:{self.shift_id}:roster",
+            row=4
+        )
+
+        roster_button.callback = self.roster
+
+        self.add_item(roster_button)
+
+    async def leave(self, i):
+
+        await shift_unregister(
+            i,
+            self.shift_id
+        )
+
+    async def info(self, i):
+
+        await shift_my_registration(
+            i,
+            self.shift_id
+        )
+
+    async def roster(self, i):
+
+        await defer(i)
+
+        if (
+            not i.guild
+            or i.guild.id != SERVER_ID
+            or not isinstance(i.user, discord.Member)
+        ):
+            return await respond(
+                i, "❌ Bez oprávnění."
+            )
+
+        if not (
+            owner(i.user)
+            or (
+                employee(i.guild.id, i.user.id)
+                and absence_employee(i.user)
+            )
+        ):
+            return await respond(
+                i, "❌ Pouze zaměstnanci Vanilla."
+            )
+
+        em = shift_roster_embed(
+            i.guild.id,
+            self.shift_id
+        )
+
+        if not em:
+            return await respond(
+                i, "❌ Směna nebyla nalezena."
+            )
+
+        em.title = "👥 VANILLA | TVOJI KOLEGOVÉ"
+
+        await i.followup.send(
+            embed=em,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+
+
+
+
+# ==========================================
+# VANILLA | SHIFT CAPACITY
+# ==========================================
+
+def shift_occupancy(g, shift_id):
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift:
+        return None
+
+    registrations = shift_registrations(
+        g,
+        shift_id
+    )
+
+    result = {}
+
+    for group in SHIFT_CAPACITY_COLUMNS:
+
+        capacity = shift_capacity(
+            shift,
+            group
+        )
+
+        occupied = sum(
+            1 for r in registrations
+            if r["position"] == group
+            and r["status"] in (
+                "registered",
+                "confirmed"
+            )
+        )
+
+        confirmed = sum(
+            1 for r in registrations
+            if r["position"] == group
+            and r["status"] == "confirmed"
+        )
+
+        reserves = sum(
+            1 for r in registrations
+            if r["position"] == group
+            and r["status"] == "reserve"
+        )
+
+        result[group] = {
+            "capacity": capacity,
+            "occupied": occupied,
+            "confirmed": confirmed,
+            "reserves": reserves,
+            "available": max(
+                0,
+                capacity - occupied
+            ),
+            "full": occupied >= capacity
+        }
+
+    return result
+
+
+def shift_capacity_bar(occupied, capacity):
+
+    if capacity <= 0:
+        return "⬛" * 10
+
+    filled = min(
+        10,
+        max(0, occupied * 10 // capacity)
+    )
+
+    return (
+        "🟩" * filled
+        + "⬛" * (10 - filled)
+    )
+
+
+
+# ==========================================
+# VANILLA | SHIFT CAPACITY DISPLAY
+# ==========================================
+
+def shift_capacity_display(g, shift_id):
+
+    occupancy = shift_occupancy(g, shift_id)
+
+    if occupancy is None:
+        return "Směna nebyla nalezena."
+
+    lines = []
+    total_occupied = 0
+    total_capacity = 0
+    total_reserves = 0
+
+    for group, data in occupancy.items():
+
+        emoji = SHIFT_ROLE_EMOJIS[group]
+
+        occupied = data["occupied"]
+        capacity = data["capacity"]
+        reserves = data["reserves"]
+
+        total_occupied += occupied
+        total_capacity += capacity
+        total_reserves += reserves
+
+        bar = shift_capacity_bar(
+            occupied,
+            capacity
+        )
+
+        status = (
+            "🔴 PLNĚ OBSAZENO"
+            if data["full"]
+            else f"🟢 Volná místa: {data['available']}"
+        )
+
+        lines.append(
+            f"**{emoji} {group} — {occupied}/{capacity}**\n"
+            f"{bar}\n"
+            f"{status}\n"
+            f"⏳ Náhradníci: {reserves}\n"
+            f"✅ Potvrzeno: {data['confirmed']}"
+        )
+
+    percent = (
+        total_occupied * 100 // total_capacity
+        if total_capacity > 0
+        else 0
+    )
+
+    lines.append(
+        "**📊 CELKOVÁ OBSAZENOST**\n"
+        f"👥 Zaměstnanci: {total_occupied}/{total_capacity}\n"
+        f"📈 Obsazenost: {percent} %\n"
+        f"⏳ Náhradníci: {total_reserves}"
+    )
+
+    return "\n\n".join(lines)
+
+
+
+# ==========================================
+# VANILLA | AUTOMATIC RESERVE PROMOTION
+# ==========================================
+
+def shift_promote_reserves(guild, shift_id, group):
+
+    g = guild.id
+    shift = planned_shift(g, shift_id)
+    now = int(time.time())
+
+    if (
+        not shift
+        or shift["status"] != "open"
+        or now >= shift["starts_at"]
+        or group not in SHIFT_CAPACITY_COLUMNS
+    ):
+        return []
+
+    occupancy = shift_occupancy(g, shift_id)
+    available = occupancy[group]["available"]
+
+    if available <= 0:
+        return []
+
+    reserves = db.execute(
+        """
+        SELECT * FROM shift_registrations
+        WHERE g=? AND shift_id=?
+        AND position=? AND status='reserve'
+        ORDER BY registered_at ASC, id ASC
+        """,
+        (g, shift_id, group)
+    ).fetchall()
+
+    promoted = []
+
+    for registration in reserves:
+
+        if available <= 0:
+            break
+
+        u = registration["u"]
+        member = guild.get_member(u)
+
+        if not member:
+            continue
+
+        if group not in shift_employee_groups(member):
+            continue
+
+        if shift_has_absence(u, shift["starts_at"]):
+            continue
+
+        result = db.execute(
+            """
+            UPDATE shift_registrations
+            SET status='registered',
+                promoted_at=?,
+                confirmed_at=NULL,
+                confirmation_deadline=NULL,
+                confirmation_result=NULL,
+                cancelled_at=NULL
+            WHERE id=? AND status='reserve'
+            """,
+            (now, registration["id"])
+        )
+
+        if result.rowcount != 1:
+            continue
+
+        shift_add_history(
+            g,
+            shift_id,
+            "promoted",
+            f"Automatické povolání náhradníka: {group}",
+            u=u
+        )
+
+        promoted.append(u)
+        available -= 1
+
+    return promoted
+
+
+
+# ==========================================
+# VANILLA | UPOZORNENI NAHRADNIKA
+# ==========================================
+
+async def shift_notify_promoted(guild, shift_id, promoted):
+
+    g = guild.id
+
+    for u in promoted:
+
+        async with planned_shift_lock(g, shift_id):
+
+            shift = planned_shift(g, shift_id)
+            registration = shift_employee_registration(
+                g, shift_id, u
+            )
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or not registration
+                or registration["status"] != "registered"
+                or registration["promotion_message"]
+
+            ):
+                continue
+
+            e = employee(g, u)
+
+            if not e:
+                continue
+
+            ch = guild.get_channel(e["channel"] or 0)
+
+            if not ch:
+                continue
+
+            em = discord.Embed(
+                title="🎉 VANILLA | POVOLÁNÍ NA SMĚNU",
+                description=(
+                    "Uvolnilo se místo a byl/a jsi "
+                    "automaticky přesunut/a mezi "
+                    "hlavní účastníky směny."
+                ),
+                color=0x9B59B6
+            )
+
+            em.add_field(
+                name="📅 Směna",
+                value=shift["title"],
+                inline=False
+            )
+
+            em.add_field(
+                name="💼 Pozice",
+                value=registration["position"]
+            )
+
+            em.add_field(
+                name="🕒 Příchod",
+                value=f"<t:{shift['starts_at']}:f>"
+            )
+
+            em.add_field(
+                name="📌 Stav",
+                value="🟢 Přihlášen/a",
+                inline=False
+            )
+
+            em.set_footer(
+                text="Vanilla Unicorn | Shift Manager"
+            )
+
+            try:
+
+                msg = await ch.send(
+                    content=f"<@{u}>",
+                    embed=em,
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[discord.Object(id=u)],
+                        roles=False,
+                        everyone=False
+                    )
+                )
+
+                with db:
+                    db.execute(
+                        """
+                        UPDATE shift_registrations
+
+                        SET promotion_message=?,
+                            promotion_channel=?
+
+                        WHERE g=? AND shift_id=? AND u=?
+                        """,
+                        (msg.id, ch.id, g, shift_id, u)
+                    )
+
+                    db.execute(
+                        """
+                        INSERT OR IGNORE INTO shift_temporary_messages
+                        (g, shift_id, u, channel_id, message_id, kind, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            g,
+                            shift_id,
+                            u,
+                            ch.id,
+                            msg.id,
+                            "promotion",
+                            int(time.time())
+                        )
+                    )
+
+
+            except Exception:
+
+                logging.exception(
+                    "Upozorneni povolaneho nahradnika"
+                )
+
+
+
+# ==========================================
+# VANILLA | KOMPAKTNI ROZPIS SMENY
+# ==========================================
+
+def shift_roster_embed(g, shift_id):
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift:
+        return None
+
+    registrations = shift_registrations(
+        g, shift_id
+    )
+
+    occupancy = shift_occupancy(
+        g, shift_id
+    )
+
+    opening = (
+        shift["opening_at"]
+        or shift["starts_at"]
+    )
+
+    closed = (
+        shift["registration_closed"]
+        or shift["status"] != "open"
+        or int(time.time()) >= shift["starts_at"]
+    )
+
+    state = (
+        "🔴 Registrace uzavřena"
+        if closed
+        else "🟢 Registrace otevřena"
+    )
+
+    em = discord.Embed(
+        title="🦄 VANILLA | ROZPIS SMĚNY",
+        description=(
+            f"**🎉 {shift['title']}**\n"
+            f"📅 <t:{shift['starts_at']}:D>\n"
+            f"🕒 Příchod: <t:{shift['starts_at']}:t>"
+            f" | Otevření: <t:{opening}:t>\n"
+            f"{state}"
+        ),
+        color=COLOR
+    )
+
+    total_occupied = 0
+    total_capacity = 0
+    total_confirmed = 0
+    total_reserves = 0
+
+    def member_list(rows):
+
+        names = ", ".join(
+            f"<@{r['u']}>"
+            for r in rows[:10]
+        )
+
+        if len(rows) > 10:
+            names += f" + dalších {len(rows) - 10}"
+
+        return names
+
+    for group, data in occupancy.items():
+
+        occupied = data["occupied"]
+        capacity = data["capacity"]
+
+        total_occupied += occupied
+        total_capacity += capacity
+        total_confirmed += data["confirmed"]
+        total_reserves += data["reserves"]
+
+        confirmed = [
+            r for r in registrations
+            if r["position"] == group
+            and r["status"] == "confirmed"
+        ]
+
+        registered = [
+            r for r in registrations
+            if r["position"] == group
+            and r["status"] == "registered"
+        ]
+
+        reserves = [
+            r for r in registrations
+            if r["position"] == group
+            and r["status"] == "reserve"
+        ]
+
+        lines = [
+            shift_capacity_bar(
+                occupied, capacity
+            )
+        ]
+
+        if confirmed:
+            lines.append(
+                "✅ " + member_list(confirmed)
+            )
+
+        if registered:
+            lines.append(
+                "🟡 " + member_list(registered)
+            )
+
+        if not confirmed and not registered:
+            lines.append("Nikdo přihlášen")
+
+        if capacity == 0:
+            lines.append("⚫ Pozice není otevřena")
+
+        elif data["full"]:
+            lines.append("🔴 Plně obsazeno")
+
+        else:
+            lines.append(
+                f"🟢 Volná místa: {data['available']}"
+            )
+
+        if reserves:
+            lines.append(
+                "⏳ Náhradníci: "
+                + member_list(reserves)
+            )
+
+        em.add_field(
+            name=(
+                f"{SHIFT_ROLE_EMOJIS[group]} "
+                f"{group.upper()} [{occupied}/{capacity}]"
+            ),
+            value="\n".join(lines),
+            inline=False
+        )
+
+    percent = (
+        total_occupied * 100 // total_capacity
+        if total_capacity > 0
+        else 0
+    )
+
+    em.add_field(
+        name="📊 CELKOVÁ OBSAZENOST",
+        value=(
+            f"👥 Přihlášeno: {total_occupied}/{total_capacity}\n"
+            f"✅ Potvrzeno: {total_confirmed}\n"
+            f"⏳ Náhradníci: {total_reserves}\n"
+            f"{shift_capacity_bar(total_occupied, total_capacity)}\n"
+            f"**{percent} % obsazeno**"
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text=(
+            f"Vanilla Unicorn | Směna #{shift_id}"
+            " | Automatický rozpis"
+        )
+    )
+
+    return em
+
+
+
+# ==========================================
+# VANILLA | SHIFT PUBLIC PANELS
+# ==========================================
+
+async def shift_publish(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+        if not shift or shift["status"] != "open":
+            return False
+
+        opening = (
+            shift["opening_at"]
+            or shift["starts_at"]
+        )
+
+        announcement = discord.Embed(
+            title="📢 VANILLA | NOVÁ SMĚNA",
+            description=(
+                f"**🎉 {shift['title']}**\n\n"
+                f"📅 Datum: <t:{shift['starts_at']}:D>\n"
+                f"🕒 Příchod: <t:{shift['starts_at']}:t>\n"
+                f"🚪 Otevření: <t:{opening}:t>\n\n"
+                f"Registrace: <#{SHIFT_REGISTRATION_CHANNEL}>\n"
+                f"Rozpis: <#{SHIFT_ROSTER_CHANNEL}>"
+            ),
+            color=COLOR
+        )
+
+        announcement.add_field(
+            name="📝 Informace",
+            value=(shift["description"] or "Bez poznámky")[:1024],
+            inline=False
+        )
+
+        announcement.set_footer(
+            text=f"Vanilla Unicorn | Směna #{shift_id}"
+        )
+
+        registration = shift_roster_embed(
+            guild.id, shift_id
+        )
+
+        registration.title = (
+            "🦄 VANILLA | PŘIHLÁŠENÍ NA SMĚNU"
+        )
+
+        roster = shift_roster_embed(
+            guild.id, shift_id
+        )
+
+        team = role(guild, "Vanilla Tým")
+
+        panels = [
+            (
+                SHIFT_ANNOUNCEMENT_CHANNEL,
+                "announcement_message",
+                announcement,
+                None,
+                team.mention if team else None
+            ),
+            (
+                SHIFT_REGISTRATION_CHANNEL,
+                "registration_message",
+                registration,
+                ShiftRegistrationView(shift_id),
+                None
+            ),
+            (
+                SHIFT_ROSTER_CHANNEL,
+                "roster_message",
+                roster,
+                None,
+                None
+            )
+        ]
+
+        success = True
+
+        for channel_id, column, em, view, content in panels:
+
+            try:
+
+                ch = guild.get_channel(channel_id)
+
+                if ch is None:
+                    ch = await guild.fetch_channel(channel_id)
+
+                if not isinstance(ch, discord.TextChannel):
+                    success = False
+                    continue
+
+                msg = None
+
+                if shift[column]:
+
+                    try:
+
+                        msg = await ch.fetch_message(
+                            shift[column]
+                        )
+
+                    except discord.NotFound:
+                        msg = None
+
+                if msg is not None:
+
+                    if msg.author.id != guild.me.id:
+                        success = False
+                        continue
+
+
+                    current_embed = (
+                        msg.embeds[0].to_dict()
+                        if msg.embeds else None
+                    )
+
+                    expected_embed = em.to_dict()
+
+                    current_buttons = [
+                        (
+                            item.custom_id,
+                            item.label,
+                            item.style,
+                            item.disabled
+                        )
+                        for row in msg.components
+                        for item in row.children
+                    ]
+
+                    expected_buttons = [
+                        (
+                            item.custom_id,
+                            item.label,
+                            item.style,
+                            item.disabled
+                        )
+                        for item in view.children
+                    ] if view else []
+
+                    if (
+                        current_embed != expected_embed
+                        or current_buttons != expected_buttons
+                    ):
+
+                        await msg.edit(
+                            embed=em,
+                            view=view,
+                            allowed_mentions=(
+                                discord.AllowedMentions.none()
+                            )
+                        )
+
+
+                else:
+
+                    msg = await ch.send(
+                        content=content,
+                        embed=em,
+                        view=view,
+                        allowed_mentions=discord.AllowedMentions(
+                            roles=[team] if content and team else False,
+                            users=False,
+                            everyone=False,
+                            replied_user=False
+                        )
+                    )
+
+                    write(
+                        f"UPDATE planned_shifts SET {column}=? "
+                        "WHERE g=? AND id=?",
+                        (msg.id, guild.id, shift_id)
+                    )
+
+            except Exception:
+
+                success = False
+
+                logging.exception(
+                    "Zverejneni smeny %s v kanalu %s",
+                    shift_id,
+                    channel_id
+                )
+
+        return success
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKA AKTUALIZACE SMEN
+# ==========================================
+
+@tasks.loop(seconds=60)
+async def kontrola_planovanych_smen():
+
+    guild = bot.get_guild(SERVER_ID)
+
+    if guild is None:
+        return
+
+    shifts = db.execute(
+        """
+        SELECT id FROM planned_shifts
+        WHERE g=? AND status='open'
+        ORDER BY starts_at
+        """,
+        (guild.id,)
+    ).fetchall()
+
+    for shift in shifts:
+
+        try:
+
+
+
+            await shift_check_absences(
+                guild,
+                shift["id"]
+            )
+
+
+            await shift_expire_confirmations(
+                guild,
+                shift["id"]
+            )
+
+            await shift_send_confirmations(
+                guild,
+                shift["id"]
+            )
+
+            await shift_publish(
+                guild,
+                shift["id"]
+            )
+
+
+
+        except Exception:
+
+
+            logging.exception(
+                "Automaticka aktualizace smeny %s",
+                shift["id"]
+            )
+
+
+    try:
+
+        await shift_cleanup_temporary_messages(guild)
+
+    except Exception:
+
+        logging.exception(
+            "Automaticky uklid docasnych zprav smen"
+        )
+
+
+
+
+    try:
+
+        await shift_process_archives(guild)
+
+    except Exception:
+
+        logging.exception(
+            "Automaticka archivace smen"
+        )
+
+
+
+
+@kontrola_planovanych_smen.before_loop
+async def pred_kontrolou_planovanych_smen():
+
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def spustit_planovane_smeny():
+
+    if not kontrola_planovanych_smen.is_running():
+
+        kontrola_planovanych_smen.start()
+
+        logging.info(
+            "Vanilla Shift Manager | Automaticka aktualizace aktivni."
+        )
+
+
+
+# ==========================================
+# VANILLA | POTVRZENI UCASTI
+# ==========================================
+
+def shift_confirmation_embed(shift, registration, deadline):
+
+    opening = shift["opening_at"] or shift["starts_at"]
+
+    em = discord.Embed(
+        title="🦄 VANILLA | POTVRZENÍ ÚČASTI",
+        description=(
+            "**Počítáš s dnešní směnou?**\n\n"
+            "Potvrď prosím svoji účast pomocí "
+            "tlačítek níže."
+        ),
+        color=COLOR
+    )
+
+    em.add_field(
+        name="🎉 Směna",
+        value=shift["title"],
+        inline=False
+    )
+
+    em.add_field(
+        name="💼 Pozice",
+        value=registration["position"],
+        inline=True
+    )
+
+    em.add_field(
+        name="📅 Datum",
+        value=f"<t:{shift['starts_at']}:D>",
+        inline=True
+    )
+
+    em.add_field(
+        name="🕒 Příchod",
+        value=f"<t:{shift['starts_at']}:t>",
+        inline=True
+    )
+
+    em.add_field(
+        name="🚪 Otevření",
+        value=f"<t:{opening}:t>",
+        inline=True
+    )
+
+    em.add_field(
+        name="⏳ Čas na potvrzení",
+        value=(
+            f"Do <t:{deadline}:t>\n"
+            f"Zbývá: <t:{deadline}:R>"
+        ),
+        inline=False
+    )
+
+    em.add_field(
+        name="⚠️ DŮLEŽITÉ",
+        value=(
+            "Pokud účast nepotvrdíš včas, "
+            "tvoje místo bude uvolněno "
+            "pro náhradníka."
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Shift Manager"
+    )
+
+    return em
+
+
+class ShiftConfirmationView(SafeView):
+
+    def __init__(self, shift_id, user_id):
+
+        super().__init__(timeout=None)
+
+        self.shift_id = int(shift_id)
+        self.user_id = int(user_id)
+
+        yes = discord.ui.Button(
+            label="ANO, DORAZÍM",
+            emoji="✅",
+            style=discord.ButtonStyle.success,
+            custom_id=(
+                f"vm:shift:{self.shift_id}:"
+                f"confirm:{self.user_id}:yes"
+            )
+        )
+
+        no = discord.ui.Button(
+            label="NE, NEDORAZÍM",
+            emoji="❌",
+            style=discord.ButtonStyle.danger,
+            custom_id=(
+                f"vm:shift:{self.shift_id}:"
+                f"confirm:{self.user_id}:no"
+            )
+        )
+
+        async def yes_callback(i):
+
+            await shift_confirmation_answer(
+                i,
+                self.shift_id,
+                self.user_id,
+                True
+            )
+
+        async def no_callback(i):
+
+            await shift_confirmation_answer(
+                i,
+                self.shift_id,
+                self.user_id,
+                False
+            )
+
+        yes.callback = yes_callback
+        no.callback = no_callback
+
+        self.add_item(yes)
+        self.add_item(no)
+
+
+
+# ==========================================
+# VANILLA | ZPRACOVANI POTVRZENI UCASTI
+# ==========================================
+
+async def shift_confirmation_answer(
+    i, shift_id, user_id, accepted
+):
+
+    await defer(i)
+
+    if (
+        i.guild is None
+        or i.guild.id != SERVER_ID
+        or i.user.id != user_id
+    ):
+        return await respond(
+            i,
+            "❌ Toto není tvoje potvrzení účasti."
+        )
+
+    g = i.guild.id
+    promoted = []
+
+    async with planned_shift_lock(g, shift_id):
+
+        shift = planned_shift(g, shift_id)
+
+        registration = shift_employee_registration(
+            g, shift_id, user_id
+        )
+
+        now = int(time.time())
+
+        if not shift or shift["status"] != "open":
+
+            return await respond(
+                i,
+                "❌ Tato směna již není aktivní."
+            )
+
+        if (
+            not registration
+            or registration["status"] != "registered"
+        ):
+            return await respond(
+                i,
+                "⚠️ Tvoje registrace již byla vyřízena."
+            )
+
+        if (
+            i.message is None
+            or registration["confirmation_message"]
+            != i.message.id
+            or registration["confirmation_channel"]
+            != i.channel_id
+        ):
+            return await respond(
+                i,
+                "❌ Toto potvrzení již není platné."
+            )
+
+        deadline = registration["confirmation_deadline"]
+
+        if (
+            not deadline
+            or now >= deadline
+            or now >= shift["starts_at"]
+        ):
+            return await respond(
+                i,
+                "⏳ Čas na potvrzení účasti vypršel."
+            )
+
+        if accepted:
+
+            if (
+                registration["position"]
+                not in shift_employee_groups(i.user)
+                or shift_has_absence(
+                    user_id, shift["starts_at"]
+                )
+            ):
+                return await respond(
+                    i,
+                    "❌ Již nesplňuješ podmínky účasti."
+                )
+
+        try:
+
+            with db:
+
+                if accepted:
+
+                    db.execute(
+                        """
+                        UPDATE shift_registrations
+                        SET status='confirmed',
+                            confirmed_at=?,
+                            confirmation_deadline=NULL,
+                            confirmation_result='accepted'
+                        WHERE id=?
+                        """,
+                        (now, registration["id"])
+                    )
+
+                    shift_add_history(
+                        g,
+                        shift_id,
+                        "confirmed",
+                        "Zaměstnanec potvrdil účast.",
+                        u=user_id,
+                        created_by=user_id
+                    )
+
+                    message = (
+                        "✅ Účast byla úspěšně potvrzena.\n"
+                        "Těšíme se na tebe!"
+                    )
+
+                else:
+
+                    db.execute(
+                        """
+                        UPDATE shift_registrations
+                        SET status='declined',
+                            cancelled_at=?,
+                            confirmation_deadline=NULL,
+                            confirmation_result='declined'
+                        WHERE id=?
+                        """,
+                        (now, registration["id"])
+                    )
+
+                    shift_add_history(
+                        g,
+                        shift_id,
+                        "declined",
+                        "Zaměstnanec odmítl účast.",
+                        u=user_id,
+                        created_by=user_id
+                    )
+
+                    promoted = shift_promote_reserves(
+                        i.guild,
+                        shift_id,
+                        registration["position"]
+                    )
+
+                    message = (
+                        "❌ Účast byla odmítnuta.\n"
+                        "Tvoje místo bylo uvolněno."
+                    )
+
+        except Exception:
+
+            logging.exception(
+                "Zpracovani potvrzeni smeny %s",
+                shift_id
+            )
+
+            return await respond(
+                i,
+                "❌ Potvrzení se nepodařilo uložit."
+            )
+
+    await respond(i, message)
+
+    if promoted:
+
+        try:
+
+            await shift_notify_promoted(
+                i.guild,
+                shift_id,
+                promoted
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Oznameni povolanym nahradnikum"
+            )
+
+    try:
+
+        await shift_publish(
+            i.guild,
+            shift_id
+        )
+
+    except Exception:
+
+        logging.exception(
+            "Aktualizace rozpisu po potvrzeni"
+        )
+
+
+
+# ==========================================
+# VANILLA | ODESILANI POTVRZENI UCASTI
+# ==========================================
+
+async def shift_send_confirmations(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+        now = int(time.time())
+
+        if not shift or shift["status"] != "open":
+            return
+
+        if now < shift["starts_at"] - SHIFT_CONFIRM_BEFORE:
+            return
+
+        if now >= shift["starts_at"]:
+            return
+
+        registrations = shift_registrations(
+            guild.id,
+            shift_id
+        )
+
+        for registration in registrations:
+
+            if registration["status"] != "registered":
+                continue
+
+            if registration["confirmation_message"]:
+                continue
+
+            if registration["confirmation_deadline"]:
+                continue
+
+            user_id = registration["u"]
+
+            member = guild.get_member(user_id)
+
+            if member is None:
+                continue
+
+            if (
+                registration["position"]
+                not in shift_employee_groups(member)
+            ):
+                continue
+
+            if shift_has_absence(
+                user_id,
+                shift["starts_at"]
+            ):
+                continue
+
+            e = employee(guild.id, user_id)
+
+            if not e or not e["channel"]:
+                continue
+
+            try:
+
+                ch = guild.get_channel(e["channel"])
+
+                if ch is None:
+
+                    ch = await guild.fetch_channel(
+                        e["channel"]
+                    )
+
+                if not isinstance(
+                    ch, discord.TextChannel
+                ):
+                    continue
+
+                now = int(time.time())
+
+                if now >= shift["starts_at"]:
+                    break
+
+                deadline = min(
+                    now + SHIFT_CONFIRM_TIMEOUT,
+                    shift["starts_at"]
+                )
+
+                em = shift_confirmation_embed(
+                    shift,
+                    registration,
+                    deadline
+                )
+
+                msg = await ch.send(
+                    content=member.mention,
+                    embed=em,
+                    view=ShiftConfirmationView(
+                        shift_id,
+                        user_id
+                    ),
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[member],
+                        roles=False,
+                        everyone=False,
+                        replied_user=False
+                    )
+                )
+
+                with db:
+
+                    db.execute(
+                        """
+                        UPDATE shift_registrations
+                        SET confirmation_deadline=?,
+                            confirmation_message=?,
+                            confirmation_channel=?
+                        WHERE id=?
+                        """,
+                        (
+                            deadline,
+                            msg.id,
+                            ch.id,
+                            registration["id"]
+                        )
+                    )
+
+                    db.execute(
+                        """
+                        INSERT OR IGNORE INTO shift_temporary_messages
+                        (g, shift_id, u, channel_id, message_id, kind, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            guild.id,
+                            shift_id,
+                            user_id,
+                            ch.id,
+                            msg.id,
+                            "confirmation",
+                            int(time.time())
+                        )
+                    )
+
+
+                    shift_add_history(
+                        guild.id,
+                        shift_id,
+                        "confirmation_sent",
+                        "Odeslána žádost o potvrzení účasti.",
+                        u=user_id
+                    )
+
+                logging.info(
+                    "Potvrzeni smeny %s odeslano uzivateli %s",
+                    shift_id,
+                    user_id
+                )
+
+            except Exception:
+
+                logging.exception(
+                    "Odesilani potvrzeni smeny %s uzivateli %s",
+                    shift_id,
+                    user_id
+                )
+
+
+# ==========================================
+# VANILLA | VYPRSENI POTVRZENI UCASTI
+# ==========================================
+
+async def shift_expire_confirmations(guild, shift_id):
+
+    promoted = []
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+        if not shift or shift["status"] != "open":
+            return
+
+        now = int(time.time())
+
+        expired = db.execute(
+            """
+            SELECT * FROM shift_registrations
+            WHERE g=?
+            AND shift_id=?
+            AND status='registered'
+            AND confirmation_deadline IS NOT NULL
+            AND confirmation_deadline<=?
+            """,
+            (
+                guild.id,
+                shift_id,
+                now
+            )
+        ).fetchall()
+
+        if not expired:
+            return
+
+        groups = set()
+
+        with db:
+
+            for registration in expired:
+
+                db.execute(
+                    """
+                    UPDATE shift_registrations
+                    SET status='expired',
+                        cancelled_at=?,
+                        confirmation_deadline=NULL,
+                        confirmation_result='timeout'
+                    WHERE id=?
+                    """,
+                    (
+                        now,
+                        registration["id"]
+                    )
+                )
+
+                shift_add_history(
+                    guild.id,
+                    shift_id,
+                    "expired",
+                    "Zaměstnanec nepotvrdil účast v časovém limitu.",
+                    u=registration["u"]
+                )
+
+                groups.add(
+                    registration["position"]
+                )
+
+            if now < shift["starts_at"]:
+
+                for group in groups:
+
+                    promoted.extend(
+                        shift_promote_reserves(
+                            guild,
+                            shift_id,
+                            group
+                        )
+                    )
+
+        logging.info(
+            "Smena %s: vyprselo %s potvrzeni",
+            shift_id,
+            len(expired)
+        )
+
+    if promoted:
+
+        try:
+
+            await shift_notify_promoted(
+                guild,
+                shift_id,
+                promoted
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Oznameni nahradnikum po vyprseni potvrzeni"
+            )
+
+
+# ==========================================
+# VANILLA | BEZPECNE MAZANI DOCASNYCH ZPRAV
+# ==========================================
+
+async def shift_delete_temporary_message(guild, message_id):
+
+    row = one(
+        """
+        SELECT * FROM shift_temporary_messages
+        WHERE g=? AND message_id=?
+        """,
+        (guild.id, message_id)
+    )
+
+    if not row:
+        return False
+
+    if row["kind"] not in ("confirmation", "promotion"):
+        return False
+
+    try:
+
+        ch = guild.get_channel(row["channel_id"])
+
+        if ch is None:
+            ch = await guild.fetch_channel(row["channel_id"])
+
+        if not isinstance(ch, discord.TextChannel):
+            return False
+
+        if ch.guild.id != guild.id:
+            return False
+
+        msg = await ch.fetch_message(row["message_id"])
+
+        if bot.user is None or msg.author.id != bot.user.id:
+            return False
+
+        await msg.delete()
+
+    except discord.NotFound:
+        pass
+
+    except Exception:
+
+        logging.exception(
+            "Mazani docasne zpravy smeny %s",
+            message_id
+        )
+
+        return False
+
+    with db:
+
+        db.execute(
+            """
+            DELETE FROM shift_temporary_messages
+            WHERE g=? AND message_id=?
+            """,
+            (guild.id, message_id)
+        )
+
+        db.execute(
+            """
+            UPDATE shift_registrations
+            SET confirmation_message=NULL,
+                confirmation_channel=NULL
+            WHERE g=? AND confirmation_message=?
+            """,
+            (guild.id, message_id)
+        )
+
+        db.execute(
+            """
+            UPDATE shift_registrations
+            SET promotion_message=NULL,
+                promotion_channel=NULL
+            WHERE g=? AND promotion_message=?
+            """,
+            (guild.id, message_id)
+        )
+
+    return True
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKY UKLID ZPRAV SMEN
+# ==========================================
+
+async def shift_cleanup_temporary_messages(guild):
+
+    rows = db.execute(
+        """
+        SELECT t.message_id
+        FROM shift_temporary_messages AS t
+
+        LEFT JOIN planned_shifts AS s
+        ON s.id=t.shift_id AND s.g=t.g
+
+        LEFT JOIN shift_registrations AS r
+        ON r.shift_id=t.shift_id
+        AND r.g=t.g AND r.u=t.u
+
+        WHERE t.g=? AND (
+
+            s.id IS NULL
+
+            OR s.status != 'open'
+
+            OR r.id IS NULL
+
+            OR r.status != 'registered'
+
+            OR (
+                t.kind='confirmation'
+                AND (
+                    r.confirmation_message IS NULL
+                    OR r.confirmation_message != t.message_id
+                )
+            )
+
+            OR (
+                t.kind='promotion'
+                AND (
+                    r.promotion_message IS NULL
+                    OR r.promotion_message != t.message_id
+                    OR r.confirmation_message IS NOT NULL
+                )
+            )
+        )
+
+        ORDER BY t.created_at
+        """,
+        (guild.id,)
+    ).fetchall()
+
+    for row in rows:
+
+        try:
+
+            await shift_delete_temporary_message(
+                guild,
+                row["message_id"]
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Automaticky uklid zpravy %s",
+                row["message_id"]
+            )
+
+
+
+# ==========================================
+# VANILLA | KONTROLA OMLUVENEK SMEN
+# ==========================================
+
+async def shift_check_absences(guild, shift_id):
+
+    g = guild.id
+    promoted = []
+
+    async with planned_shift_lock(g, shift_id):
+
+        shift = planned_shift(g, shift_id)
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or int(time.time()) >= shift["starts_at"]
+        ):
+            return
+
+        registrations = shift_registrations(
+            g, shift_id
+        )
+
+        with db:
+
+            for registration in registrations:
+
+                if registration["status"] not in (
+                    "registered",
+                    "confirmed",
+                    "reserve"
+                ):
+                    continue
+
+                u = registration["u"]
+
+                if not shift_has_absence(
+                    u, shift["starts_at"]
+                ):
+                    continue
+
+                db.execute(
+                    """
+                    UPDATE shift_registrations
+                    SET status='cancelled',
+                        cancelled_at=?,
+                        confirmation_deadline=NULL,
+                        confirmation_result='excused',
+                        attendance_status='excused'
+                    WHERE id=?
+                    """,
+                    (
+                        int(time.time()),
+                        registration["id"]
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    shift_id,
+                    "excused",
+                    "Odhlaseni ze smeny: schvalena omluvenka",
+                    u=u
+                )
+
+            for group in SHIFT_CAPACITY_COLUMNS:
+
+                promoted.extend(
+                    shift_promote_reserves(
+                        guild,
+                        shift_id,
+                        group
+                    )
+                )
+
+    if promoted:
+
+        await shift_notify_promoted(
+            guild,
+            shift_id,
+            promoted
+        )
+
+
+
+# ==========================================
+# VANILLA | SKUTECNE ODPRACOVANY CAS
+# ==========================================
+
+def shift_worked_seconds(g, u, start, end):
+
+    if end <= start:
+        return 0
+
+    rows = db.execute(
+        """
+        SELECT started_at, ended_at
+        FROM economy_shifts
+        WHERE g=? AND u=?
+        AND started_at < ?
+        AND ended_at > ?
+        ORDER BY started_at
+        """,
+        (g, u, end, start)
+    ).fetchall()
+
+    intervals = []
+
+    for row in rows:
+
+        overlap_start = max(
+            start,
+            row["started_at"]
+        )
+
+        overlap_end = min(
+            end,
+            row["ended_at"]
+        )
+
+        if overlap_end > overlap_start:
+
+            intervals.append(
+                (overlap_start, overlap_end)
+            )
+
+    e = employee(g, u)
+
+    if e and e["started"]:
+
+        overlap_start = max(
+            start,
+            e["started"]
+        )
+
+        if end > overlap_start:
+
+            intervals.append(
+                (overlap_start, end)
+            )
+
+    if not intervals:
+        return 0
+
+    intervals.sort()
+
+    total = 0
+
+    current_start, current_end = intervals[0]
+
+    for next_start, next_end in intervals[1:]:
+
+        if next_start <= current_end:
+
+            current_end = max(
+                current_end,
+                next_end
+            )
+
+        else:
+
+            total += current_end - current_start
+
+            current_start = next_start
+            current_end = next_end
+
+    total += current_end - current_start
+
+    return total
+
+
+
+# ==========================================
+# VANILLA | VYHODNOCENI DOCHAZKY
+# ==========================================
+
+def shift_evaluate_attendance(g, shift_id, closed_at):
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift:
+        raise ValueError("Smena nebyla nalezena")
+
+    if closed_at < shift["starts_at"]:
+        raise ValueError("Smena jeste nezacala")
+
+    registrations = shift_registrations(
+        g, shift_id
+    )
+
+    results = {
+        "attended": 0,
+        "absent": 0,
+        "excused": 0,
+        "reserve": 0,
+        "cancelled": 0,
+        "declined": 0,
+        "expired": 0,
+        "total_seconds": 0
+    }
+
+    for registration in registrations:
+
+        u = registration["u"]
+        status = registration["status"]
+
+        seconds = shift_worked_seconds(
+            g,
+            u,
+            shift["starts_at"],
+            closed_at
+        )
+
+        if seconds > 0:
+
+            attendance = "attended"
+
+        elif (
+            registration["confirmation_result"] == "excused"
+            or shift_has_absence(
+                u, shift["starts_at"]
+            )
+        ):
+
+            attendance = "excused"
+
+        elif status == "reserve":
+
+            attendance = "reserve"
+
+        elif status == "cancelled":
+
+            attendance = "cancelled"
+
+        elif status == "declined":
+
+            attendance = "declined"
+
+        elif status == "expired":
+
+            attendance = "expired"
+
+        else:
+
+            attendance = "absent"
+
+        db.execute(
+            """
+            UPDATE shift_registrations
+            SET attendance_status=?,
+                attendance_seconds=?
+            WHERE g=? AND shift_id=? AND u=?
+            """,
+            (
+                attendance,
+                seconds,
+                g,
+                shift_id,
+                u
+            )
+        )
+
+        results[attendance] += 1
+        results["total_seconds"] += seconds
+
+    return results
+
+
+
+
+# ==========================================
+# VANILLA | PROPOJENI SMEN S EKONOMIKOU
+# ==========================================
+
+def shift_link_economy(g, shift_id, session_id):
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift:
+        raise ValueError("Smena nebyla nalezena")
+
+    if shift["status"] != "open":
+        raise ValueError("Smena neni aktivni")
+
+    session = one(
+        """
+        SELECT * FROM economy_sessions
+        WHERE g=? AND id=? AND status='open'
+        """,
+        (g, session_id)
+    )
+
+    if not session:
+        raise ValueError("Podnik neni otevreny")
+
+    if shift["economy_session_id"] == session_id:
+        return True
+
+    if shift["economy_session_id"] is not None:
+        raise ValueError(
+            "Smena je jiz propojena s jinym provozem"
+        )
+
+    existing = one(
+        """
+        SELECT id FROM planned_shifts
+        WHERE g=? AND economy_session_id=?
+        """,
+        (g, session_id)
+    )
+
+    if existing:
+        raise ValueError(
+            "Provoz je jiz propojen s jinou smenou"
+        )
+
+    with db:
+
+        db.execute(
+            """
+            UPDATE planned_shifts
+            SET economy_session_id=?
+            WHERE g=? AND id=?
+            """,
+            (session_id, g, shift_id)
+        )
+
+        shift_add_history(
+            g,
+            shift_id,
+            "economy_linked",
+            f"Propojeno s provozem #{session_id}"
+        )
+
+    return True
+
+
+
+
+# ==========================================
+# VANILLA | VYBER SMENY PRI OTEVRENI
+# ==========================================
+
+class EconomyShiftOpenView(SafeView):
+
+    def __init__(self, u, shifts):
+
+        super().__init__(timeout=180)
+
+        self.u = u
+        self.selected_shift = None
+        self.used = False
+
+        self.shift_ids = {
+            shift["id"] for shift in shifts
+        }
+
+        options = []
+
+        for shift in shifts:
+
+            opening = datetime.fromtimestamp(
+                shift["opening_at"] or shift["starts_at"],
+                ZoneInfo("Europe/Prague")
+            ).strftime("%H:%M")
+
+            options.append(
+                discord.SelectOption(
+                    label=shift["title"][:100],
+                    value=str(shift["id"]),
+                    description=f"Otevreni: {opening}",
+                    emoji="📅"
+                )
+            )
+
+        self.selector = discord.ui.Select(
+            placeholder="Vyber naplánovanou směnu",
+            options=options,
+            min_values=1,
+            max_values=1,
+            row=0
+        )
+
+        self.selector.callback = self.select_shift
+
+        self.add_item(self.selector)
+
+    async def interaction_check(self, i):
+
+        if (
+            i.user.id != self.u
+            or not economy_allowed(i)
+        ):
+
+            await respond(
+                i,
+                "❌ Nemáš oprávnění."
+            )
+
+            return False
+
+        return True
+
+    async def select_shift(self, i):
+
+        if self.used:
+            return await respond(
+                i, "⚠️ Tento výběr již byl použit."
+            )
+
+        shift_id = int(
+            self.selector.values[0]
+        )
+
+        if shift_id not in self.shift_ids:
+
+            return await respond(
+                i, "❌ Neplatná směna."
+            )
+
+        shift = planned_shift(
+            i.guild.id,
+            shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["economy_session_id"] is not None
+        ):
+
+            self.selected_shift = None
+
+            return await respond(
+                i, "❌ Směna již není dostupná."
+            )
+
+        self.selected_shift = shift_id
+
+        await respond(
+            i,
+            f"✅ Vybraná směna: **{shift['title']}**\n"
+            "Nyní potvrď otevření podniku."
+        )
+
+    @discord.ui.button(
+        label="OTEVŘÍT SE SMĚNOU",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        row=1
+    )
+    async def open_with_shift(self, i, b):
+
+        if self.used:
+            return await respond(
+                i, "⚠️ Tento výběr již byl použit."
+            )
+
+        if self.selected_shift is None:
+
+            return await respond(
+                i, "❌ Nejdříve vyber směnu."
+            )
+
+        self.used = True
+
+        await defer(i)
+
+        await economy_open_session(
+            i,
+            self.selected_shift
+        )
+
+        self.stop()
+
+        try:
+
+            await i.message.edit(view=None)
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Odstraneni vyberu smeny"
+            )
+
+    @discord.ui.button(
+        label="OTEVŘÍT BEZ SMĚNY",
+        style=discord.ButtonStyle.secondary,
+        row=2
+    )
+    async def open_without_shift(self, i, b):
+
+        if self.used:
+            return await respond(
+                i, "⚠️ Tento výběr již byl použit."
+            )
+
+        self.used = True
+
+        await defer(i)
+
+        await economy_open_session(i)
+
+        self.stop()
+
+        try:
+
+            await i.message.edit(view=None)
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Odstraneni vyberu smeny"
+            )
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKE UZAVRENI SMENY
+# ==========================================
+
+def shift_close_from_economy(
+    g, session_id, closed_at, closed_by
+):
+
+    shift = one(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND economy_session_id=?
+        AND status='open'
+        """,
+        (g, session_id)
+    )
+
+    if not shift:
+        return None
+
+    shift_id = shift["id"]
+
+    if closed_at < shift["starts_at"]:
+        raise ValueError(
+            "Naplanovana smena jeste nezacala"
+        )
+
+    results = shift_evaluate_attendance(
+        g,
+        shift_id,
+        closed_at
+    )
+
+    db.execute(
+        """
+        UPDATE planned_shifts
+        SET status='closed',
+            registration_closed=1,
+            ends_at=?,
+            closed_at=?,
+            closed_by=?
+        WHERE g=? AND id=?
+        AND status='open'
+        """,
+        (
+            closed_at,
+            closed_at,
+            closed_by,
+            g,
+            shift_id
+        )
+    )
+
+    shift_add_history(
+        g,
+        shift_id,
+        "closed",
+        (
+            f"Automaticke uzavreni provozu "
+            f"#{session_id} | "
+            f"Pritomni: {results['attended']} | "
+            f"Nepritomni: {results['absent']} | "
+            f"Omluveni: {results['excused']}"
+        ),
+        created_by=closed_by
+    )
+
+    return shift_id
+
+
+
+# ==========================================
+# VANILLA | PODEKOVANI ZA SMENU
+# ==========================================
+
+def shift_thanks_embed(g, shift_id):
+
+    shift = planned_shift(g, shift_id)
+
+    if not shift or shift["status"] != "closed":
+        return None
+
+    attendees = [
+        r for r in shift_registrations(g, shift_id)
+        if r["attendance_status"] == "attended"
+    ]
+
+    capacity = sum(
+        shift_capacity(shift, group)
+        for group in SHIFT_CAPACITY_COLUMNS
+    )
+
+    em = discord.Embed(
+        title="🦄 VANILLA UNICORN | PODĚKOVÁNÍ ZA SMĚNU",
+        description=(
+            f"**{shift['title']}**\n\n"
+            "Děkujeme všem zaměstnancům, kteří se "
+            "zúčastnili dnešní směny a přispěli "
+            "k úspěšnému průběhu večera."
+        ),
+        color=0x9B59B6
+    )
+
+    em.add_field(
+        name="📅 Datum",
+        value=f"<t:{shift['starts_at']}:D>",
+        inline=True
+    )
+
+    em.add_field(
+        name="📌 Stav",
+        value="🟢 UKONČENO",
+        inline=True
+    )
+
+    em.add_field(
+        name="👥 Celková účast",
+        value=(
+            f"**{len(attendees)}/{capacity}**\n"
+            f"{shift_capacity_bar(len(attendees), capacity)}"
+        ),
+        inline=False
+    )
+
+    for group in SHIFT_CAPACITY_COLUMNS:
+
+        members = [
+            r for r in attendees
+            if r["position"] == group
+        ]
+
+        limit = shift_capacity(shift, group)
+
+        names = " ".join(
+            f"<@{r['u']}>"
+            for r in members[:35]
+        )
+
+        if len(members) > 35:
+            names += f"\n+ dalších {len(members) - 35}"
+
+        em.add_field(
+            name=(
+                f"{SHIFT_ROLE_EMOJIS[group]} "
+                f"{group} — {len(members)}/{limit}"
+            ),
+            value=names or "—",
+            inline=False
+        )
+
+    em.add_field(
+        name="💜 Poděkování vedení",
+        value=(
+            "Vážíme si vaší práce, nasazení a času, "
+            "který věnujete našemu podniku.\n\n"
+            f"👑 **{SHIFT_OWNER_NAME} — Majitel**\n"
+            f"👑 **{SHIFT_COOWNER_NAME} — Spolumajitelka**"
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Poděkování #{shift_id}"
+    )
+
+    return em
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKE ODESLANI PODEKOVANI
+# ==========================================
+
+async def shift_send_thanks(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+        if not shift or shift["status"] != "closed":
+            return False
+
+        if shift["thanks_message"]:
+            return True
+
+        ch = guild.get_channel(
+            SHIFT_ANNOUNCEMENT_CHANNEL
+        )
+
+        if not ch:
+            logging.warning(
+                "Chybi kanal oznameni smen"
+            )
+            return False
+
+        em = shift_thanks_embed(
+            guild.id,
+            shift_id
+        )
+
+        if em is None:
+            return False
+
+        attendees = [
+            r for r in shift_registrations(
+                guild.id, shift_id
+            )
+            if r["attendance_status"] == "attended"
+        ]
+
+        users = [
+            discord.Object(id=u)
+            for u in dict.fromkeys(
+                r["u"] for r in attendees
+            )
+        ]
+
+        mentions = " ".join(
+            f"<@{u.id}>" for u in users
+        )
+
+        try:
+
+            async for msg in ch.history(
+                limit=None,
+                after=datetime.fromtimestamp(
+                    shift["closed_at"] - 60,
+                    tz=ZoneInfo("UTC")
+                )
+            ):
+
+                if msg.author.id != guild.me.id:
+                    continue
+
+                if any(
+                    e.footer.text == em.footer.text
+                    for e in msg.embeds
+                ):
+
+                    write(
+                        """
+                        UPDATE planned_shifts
+                        SET thanks_message=?
+                        WHERE g=? AND id=?
+                        """,
+                        (msg.id, guild.id, shift_id)
+                    )
+
+                    return True
+
+            if len(mentions) > 2000 or len(users) > 100:
+                logging.warning(
+                    "Prilis mnoho oznaceni u smeny %s",
+                    shift_id
+                )
+                mentions = ""
+                users = []
+
+            msg = await ch.send(
+                content=mentions or None,
+                embed=em,
+                allowed_mentions=discord.AllowedMentions(
+                    users=users,
+                    roles=False,
+                    everyone=False,
+                    replied_user=False
+                )
+            )
+
+            with db:
+
+                db.execute(
+                    """
+                    UPDATE planned_shifts
+                    SET thanks_message=?
+                    WHERE g=? AND id=?
+                    """,
+                    (
+                        msg.id,
+                        guild.id,
+                        shift_id
+                    )
+                )
+
+                shift_add_history(
+                    guild.id,
+                    shift_id,
+                    "thanks_sent",
+                    "Odeslano podekovani zamestnancum"
+                )
+
+            return True
+
+        except Exception:
+
+            logging.exception(
+                "Odeslani podekovani za smenu %s",
+                shift_id
+            )
+
+            return False
+
+
+
+# ==========================================
+# VANILLA | HISTORIE SMENY
+# ==========================================
+
+def shift_archive_embeds(g, shift_id):
+
+    shift = planned_shift(g, shift_id)
+
+
+    if not shift or shift["status"] not in ("closed", "cancelled"):
+
+        return []
+
+    if shift["status"] == "cancelled":
+        return shift_cancel_archive(g, shift_id)
+
+
+    registrations = shift_registrations(
+        g, shift_id
+    )
+
+    statuses = {
+        "attended": "🟢 Dorazili",
+        "absent": "🔴 Nedorazili",
+        "excused": "🟡 Omluveni",
+        "reserve": "⚪ Nepovolaní náhradníci",
+        "cancelled": "⚪ Odhlášení",
+        "declined": "❌ Odmítli účast",
+        "expired": "⏳ Nepotvrdili účast"
+    }
+
+    em = discord.Embed(
+        title=f"📁 VANILLA | HISTORIE SMĚNY #{shift_id}",
+        description=f"**{shift['title']}**",
+        color=COLOR
+    )
+
+    em.add_field(
+        name="📅 Datum",
+        value=f"<t:{shift['starts_at']}:D>"
+    )
+
+    em.add_field(
+        name="📌 Stav",
+        value="🟢 UZAVŘENO"
+    )
+
+    em.add_field(
+        name="🕒 Nástup",
+        value=f"<t:{shift['starts_at']}:t>"
+    )
+
+    em.add_field(
+        name="🚪 Otevření",
+        value=(
+            f"<t:{shift['opening_at']}:t>"
+            if shift["opening_at"]
+            else "Neuvedeno"
+        )
+    )
+
+    em.add_field(
+        name="🔒 Ukončení",
+        value=f"<t:{shift['closed_at']}:f>"
+    )
+
+    em.add_field(
+        name="👑 Uzavřel",
+        value=f"<@{shift['closed_by']}>"
+    )
+
+    summary = []
+
+    for status, label in statuses.items():
+
+        count = sum(
+            1 for r in registrations
+            if r["attendance_status"] == status
+        )
+
+        summary.append(
+            f"{label}: **{count}**"
+        )
+
+    em.add_field(
+        name="📊 Docházka",
+        value="\n".join(summary),
+        inline=False
+    )
+
+    for group in SHIFT_CAPACITY_COLUMNS:
+
+        capacity = shift_capacity(
+            shift, group
+        )
+
+        attended = sum(
+            1 for r in registrations
+            if r["position"] == group
+            and r["attendance_status"] == "attended"
+        )
+
+        em.add_field(
+            name=f"{SHIFT_ROLE_EMOJIS[group]} {group}",
+            value=(
+                f"**{attended}/{capacity}**\n"
+                f"{shift_capacity_bar(attended, capacity)}"
+            ),
+            inline=False
+        )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Archiv #{shift_id}"
+    )
+
+    embeds = [em]
+
+    for status, label in statuses.items():
+
+        members = [
+            r for r in registrations
+            if r["attendance_status"] == status
+        ]
+
+        if not members:
+            continue
+
+        for start in range(0, len(members), 10):
+
+            page = discord.Embed(
+                title=f"{label} | Směna #{shift_id}",
+                color=COLOR
+            )
+
+            for r in members[start:start + 10]:
+
+                page.add_field(
+                    name=r["name"][:100],
+                    value=(
+                        f"👤 <@{r['u']}>\n"
+                        f"💼 Pozice: {r['position']}\n"
+                        f"⏱️ Odpracováno: "
+                        f"{duration(r['attendance_seconds'] or 0)}"
+                    ),
+                    inline=False
+                )
+
+            page.set_footer(
+                text=(
+                    f"Vanilla Unicorn | Archiv #{shift_id}"
+                    f" | {status} | {start // 10 + 1}"
+                )
+            )
+
+            embeds.append(page)
+
+    return embeds
+
+
+
+# ==========================================
+# VANILLA | UKLID UKONCENE SMENY
+# ==========================================
+
+async def shift_cleanup_closed(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(
+            guild.id,
+            shift_id
+        )
+
+
+        if not shift or shift["status"] not in ("closed", "cancelled"):
+
+            return False
+
+        if not shift["history_message"]:
+            return False
+
+        if not shift["thanks_message"]:
+            return False
+
+        success = True
+
+        panels = (
+            (
+                "announcement_message",
+                SHIFT_ANNOUNCEMENT_CHANNEL
+            ),
+            (
+                "registration_message",
+                SHIFT_REGISTRATION_CHANNEL
+            ),
+            (
+                "roster_message",
+                SHIFT_ROSTER_CHANNEL
+            )
+        )
+
+        for column, channel_id in panels:
+
+            message_id = shift[column]
+
+            if not message_id:
+                continue
+
+            if message_id in (
+                shift["thanks_message"],
+                shift["history_message"]
+            ):
+
+                success = False
+                continue
+
+            try:
+
+                ch = guild.get_channel(channel_id)
+
+                if ch is None:
+                    ch = await guild.fetch_channel(
+                        channel_id
+                    )
+
+                if not isinstance(
+                    ch, discord.TextChannel
+                ):
+
+                    success = False
+                    continue
+
+                if ch.guild.id != guild.id:
+
+                    success = False
+                    continue
+
+                msg = await ch.fetch_message(
+                    message_id
+                )
+
+                if (
+                    bot.user is None
+                    or msg.author.id != bot.user.id
+                ):
+
+                    success = False
+                    continue
+
+                await msg.delete()
+
+            except discord.NotFound:
+                pass
+
+            except Exception:
+
+                success = False
+
+                logging.exception(
+                    "Mazani panelu smeny %s",
+                    shift_id
+                )
+
+                continue
+
+            write(
+                f"""
+                UPDATE planned_shifts
+                SET {column}=NULL
+                WHERE g=? AND id=?
+                AND {column}=?
+                """,
+                (
+                    guild.id,
+                    shift_id,
+                    message_id
+                )
+            )
+
+        temporary = db.execute(
+            """
+            SELECT message_id
+            FROM shift_temporary_messages
+            WHERE g=? AND shift_id=?
+            """,
+            (guild.id, shift_id)
+        ).fetchall()
+
+        for row in temporary:
+
+            try:
+
+                deleted = await shift_delete_temporary_message(
+                    guild,
+                    row["message_id"]
+                )
+
+                if not deleted:
+                    success = False
+
+            except Exception:
+
+                success = False
+
+                logging.exception(
+                    "Uklid osobni slozky smeny %s",
+                    shift_id
+                )
+
+        return success
+
+
+
+# ==========================================
+# VANILLA | AUTOMATICKA ARCHIVACE SMEN
+# ==========================================
+
+async def shift_send_archive(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+
+        if not shift or shift["status"] not in ("closed", "cancelled"):
+
+            return False
+
+        if shift["history_message"]:
+            return True
+
+        ch = guild.get_channel(SHIFT_HISTORY_CHANNEL)
+
+        if not isinstance(ch, discord.TextChannel):
+            return False
+
+        embeds = shift_archive_embeds(
+            guild.id,
+            shift_id
+        )
+
+        if not embeds:
+            return False
+
+        existing = {}
+
+        async for msg in ch.history(
+            limit=None,
+            after=datetime.fromtimestamp(
+                shift["closed_at"] - 60,
+                tz=ZoneInfo("UTC")
+            )
+        ):
+
+            if msg.author.id != bot.user.id:
+                continue
+
+            for em in msg.embeds:
+
+                if em.footer.text:
+                    existing[em.footer.text] = msg.id
+
+        first_message = None
+
+        for em in embeds:
+
+            marker = em.footer.text
+
+            if marker in existing:
+
+                message_id = existing[marker]
+
+            else:
+
+                msg = await ch.send(
+                    embed=em,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+
+                message_id = msg.id
+
+            if first_message is None:
+                first_message = message_id
+
+        write(
+            """
+            UPDATE planned_shifts
+            SET history_message=?
+            WHERE g=? AND id=?
+            """,
+            (first_message, guild.id, shift_id)
+        )
+
+        return True
+
+
+async def shift_finalize_closed(guild, shift_id):
+
+    shift = planned_shift(guild.id, shift_id)
+
+
+    if not shift or shift["status"] not in ("closed", "cancelled"):
+
+        return False
+
+    if shift["archived_at"]:
+        return True
+
+
+    if shift["status"] == "closed":
+
+        if not await shift_send_thanks(guild, shift_id):
+            return False
+
+    else:
+
+        if not await shift_send_cancel_notice(guild, shift_id):
+            return False
+
+
+    if not await shift_send_archive(guild, shift_id):
+        return False
+
+    if not await shift_cleanup_closed(guild, shift_id):
+        return False
+
+    with db:
+
+        result = db.execute(
+            """
+            UPDATE planned_shifts
+            SET archived_at=?
+            WHERE g=? AND id=?
+            AND status IN ('closed', 'cancelled')
+            AND archived_at IS NULL
+            """,
+            (
+                int(time.time()),
+                guild.id,
+                shift_id
+            )
+        )
+
+        if result.rowcount == 1:
+
+            shift_add_history(
+                guild.id,
+                shift_id,
+                "archived",
+                "Smena uspesne archivovana"
+            )
+
+    return True
+
+
+async def shift_process_archives(guild):
+
+    rows = db.execute(
+        """
+        SELECT id FROM planned_shifts
+        WHERE g=?
+        AND (
+            (status='closed' AND economy_session_id IS NOT NULL)
+            OR status='cancelled'
+        )
+        
+        AND archived_at IS NULL
+        ORDER BY closed_at
+        """,
+        (guild.id,)
+    ).fetchall()
+
+    for row in rows:
+
+        try:
+
+            await shift_finalize_closed(
+                guild,
+                row["id"]
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Automaticka archivace smeny %s",
+                row["id"]
+            )
+
+
+
+# ==========================================
+# VANILLA | PREHLED PLANOVANYCH SMEN
+# ==========================================
+
+async def shift_management_overview(i):
+
+    await defer(i)
+
+    if not shift_management_read_allowed(i):
+
+        return await respond(
+            i,
+            "❌ Nemáš oprávnění."
+        )
+
+    g = i.guild.id
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND status='open'
+        ORDER BY starts_at
+        """,
+        (g,)
+    ).fetchall()
+
+    if not shifts:
+
+        em = discord.Embed(
+            title="📋 VANILLA | PŘEHLED SMĚN",
+            description=(
+                "Momentálně není naplánována "
+                "žádná směna."
+            ),
+            color=COLOR
+        )
+
+        return await i.followup.send(
+            embed=em,
+            ephemeral=True
+        )
+
+    for start in range(0, len(shifts), 5):
+
+        em = discord.Embed(
+            title="📋 VANILLA | PŘEHLED SMĚN",
+            description=(
+                f"Celkem aktivních směn: **{len(shifts)}**"
+            ),
+            color=COLOR
+        )
+
+        for shift in shifts[start:start + 5]:
+
+            occupancy = shift_occupancy(
+                g,
+                shift["id"]
+            )
+
+            occupied = sum(
+                x["occupied"]
+                for x in occupancy.values()
+            )
+
+            capacity = sum(
+                x["capacity"]
+                for x in occupancy.values()
+            )
+
+            confirmed = sum(
+                x["confirmed"]
+                for x in occupancy.values()
+            )
+
+            reserves = sum(
+                x["reserves"]
+                for x in occupancy.values()
+            )
+
+            registration = (
+                "🔴 UZAVŘENO"
+                if shift["registration_closed"]
+                or int(time.time()) >= shift["starts_at"]
+                else "🟢 OTEVŘENO"
+            )
+
+            opening = (
+                f"<t:{shift['opening_at']}:t>"
+                if shift["opening_at"]
+                else "Neuvedeno"
+            )
+
+            em.add_field(
+                name=f"#{shift['id']} | {shift['title']}",
+                value=(
+                    f"📅 Datum: <t:{shift['starts_at']}:D>\n"
+                    f"🕒 Sraz: <t:{shift['starts_at']}:t>\n"
+                    f"🚪 Otevření: {opening}\n"
+                    f"👥 Obsazeno: **{occupied}/{capacity}**\n"
+                    f"{shift_capacity_bar(occupied, capacity)}\n"
+                    f"✅ Potvrzeno: **{confirmed}**\n"
+                    f"🔄 Náhradníci: **{reserves}**\n"
+                    f"📋 Přihlašování: {registration}"
+                ),
+                inline=False
+            )
+
+        em.set_footer(
+            text=(
+                "Vanilla Unicorn | Správa směn"
+                f" | Strana {start // 5 + 1}"
+            )
+        )
+
+        await i.followup.send(
+            embed=em,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+
+# ==========================================
+# VANILLA | UPRAVA SMENY
+# ==========================================
+
+class ShiftEditModal(discord.ui.Modal):
+
+    def __init__(self, shift):
+
+        super().__init__(title="Vanilla | Úprava směny")
+
+        self.shift_id = shift["id"]
+        self.original = dict(shift)
+
+        tz = ZoneInfo("Europe/Prague")
+
+        arrival = datetime.fromtimestamp(
+            shift["starts_at"], tz
+        )
+
+        opening = datetime.fromtimestamp(
+            shift["opening_at"] or shift["starts_at"], tz
+        )
+
+        self.shift_title = discord.ui.TextInput(
+            label="Název směny",
+            default=shift["title"],
+            max_length=80
+        )
+
+        self.shift_date = discord.ui.TextInput(
+            label="Datum směny",
+            default=arrival.strftime("%d.%m.%Y"),
+            max_length=10
+        )
+
+        self.arrival = discord.ui.TextInput(
+            label="Čas příchodu",
+            default=arrival.strftime("%H:%M"),
+            max_length=5
+        )
+
+        self.opening = discord.ui.TextInput(
+            label="Čas otevření",
+            default=opening.strftime("%H:%M"),
+            max_length=5
+        )
+
+        self.notes = discord.ui.TextInput(
+            label="Poznámka",
+            default=shift["description"] or "",
+            required=False,
+            style=discord.TextStyle.paragraph,
+            max_length=1000
+        )
+
+        for item in (
+            self.shift_title,
+            self.shift_date,
+            self.arrival,
+            self.opening,
+            self.notes
+        ):
+            self.add_item(item)
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not shift_management_allowed(i):
+            return await respond(i, "❌ Nemáš oprávnění.")
+
+        tz = ZoneInfo("Europe/Prague")
+
+        try:
+
+            day = self.shift_date.value.strip()
+
+            arrival = datetime.strptime(
+                f"{day} {self.arrival.value.strip()}",
+                "%d.%m.%Y %H:%M"
+            ).replace(tzinfo=tz)
+
+            opening = datetime.strptime(
+                f"{day} {self.opening.value.strip()}",
+                "%d.%m.%Y %H:%M"
+            ).replace(tzinfo=tz)
+
+            for dt in (arrival, opening):
+
+                if (
+                    datetime.fromtimestamp(
+                        dt.timestamp(), tz
+                    ).replace(tzinfo=None)
+                    != dt.replace(tzinfo=None)
+                    or dt.replace(fold=0).utcoffset()
+                    != dt.replace(fold=1).utcoffset()
+                ):
+                    raise ValueError()
+
+            starts_at = int(arrival.timestamp())
+            opening_at = int(opening.timestamp())
+
+            if starts_at <= time.time():
+                raise ValueError()
+
+            if opening_at < starts_at:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i,
+                "❌ Neplatné datum nebo čas směny."
+            )
+
+        title = self.shift_title.value.strip()
+
+        if not title:
+            return await respond(i, "❌ Zadej název.")
+
+        g = i.guild.id
+
+        async with planned_shift_lock(g, self.shift_id):
+
+            shift = planned_shift(g, self.shift_id)
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or shift["economy_session_id"] is not None
+                or shift["starts_at"] <= time.time()
+            ):
+
+                return await respond(
+                    i,
+                    "❌ Tuto směnu už nelze upravit."
+                )
+
+            if any(
+                shift[key] != self.original[key]
+                for key in (
+                    "title", "description",
+                    "starts_at", "opening_at"
+                )
+            ):
+
+                return await respond(
+                    i,
+                    "❌ Směna byla mezitím upravena. "
+                    "Otevři formulář znovu."
+                )
+
+            registrations = shift_registrations(
+                g, self.shift_id
+            )
+
+            time_changed = (
+                starts_at != shift["starts_at"]
+                or opening_at != shift["opening_at"]
+            )
+
+            if time_changed and registrations:
+
+                return await respond(
+                    i,
+                    "❌ Směna už má registrace. "
+                    "Termín nelze bezpečně změnit."
+                )
+
+            with db:
+
+                db.execute(
+                    """
+                    UPDATE planned_shifts
+                    SET title=?,description=?,
+                    starts_at=?,opening_at=?
+                    WHERE g=? AND id=?
+                    """,
+                    (
+                        title,
+                        self.notes.value.strip(),
+                        starts_at,
+                        opening_at,
+                        g,
+                        self.shift_id
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    self.shift_id,
+                    "edited",
+                    "Vedení upravilo směnu",
+                    created_by=i.user.id
+                )
+
+        await respond(
+            i,
+            "✅ Úprava směny byla uložena."
+        )
+
+        await shift_publish(
+            i.guild,
+            self.shift_id
+        )
+
+
+class ShiftEditSelectView(SafeView):
+
+    def __init__(self, user_id, shifts):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+
+        select = discord.ui.Select(
+            placeholder="Vyber směnu k úpravě",
+            options=[
+                discord.SelectOption(
+                    label=f"#{s['id']} | {s['title']}"[:100],
+                    value=str(s["id"]),
+                    description=datetime.fromtimestamp(
+                        s["starts_at"],
+                        ZoneInfo("Europe/Prague")
+                    ).strftime("%d.%m.%Y %H:%M")
+                )
+                for s in shifts
+            ]
+        )
+
+        select.callback = self.selected
+
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift_id = int(self.children[0].values[0])
+
+        shift = planned_shift(
+            i.guild.id,
+            shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["economy_session_id"] is not None
+            or shift["starts_at"] <= time.time()
+        ):
+
+            return await respond(
+                i, "❌ Směnu už nelze upravit."
+            )
+
+
+        await i.response.send_message(
+            "⚙️ Vyber, co chceš upravit:",
+            view=ShiftEditOptionsView(
+                i.user.id, shift_id
+            ),
+            ephemeral=True
+        )
+
+
+
+async def shift_management_edit(i):
+
+    await defer(i)
+
+    if not shift_management_allowed(i):
+
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND status='open'
+        AND starts_at>?
+        AND economy_session_id IS NULL
+        ORDER BY starts_at
+        LIMIT 25
+        """,
+        (i.guild.id, int(time.time()))
+    ).fetchall()
+
+    if not shifts:
+
+        return await respond(
+            i, "Žádná směna není dostupná k úpravě."
+        )
+
+    await i.followup.send(
+        "⚙️ Vyber směnu, kterou chceš upravit:",
+        view=ShiftEditSelectView(
+            i.user.id,
+            shifts
+        ),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | RUCNI SPRAVA ZAMESTNANCU SMENY
+# ==========================================
+
+class ShiftEmployeeModal(discord.ui.Modal):
+
+    def __init__(self, shift_id, action):
+
+        super().__init__(
+            title="Vanilla | Správa zaměstnanců"
+        )
+
+        self.shift_id = shift_id
+        self.action = action
+
+        self.member_id = discord.ui.TextInput(
+            label="Discord ID zaměstnance",
+            max_length=20
+        )
+
+        self.add_item(self.member_id)
+
+        if action == "add":
+
+            self.group = discord.ui.TextInput(
+                label="Pracovní pozice",
+                placeholder="Security / Barman / Tanečnice / DJ",
+                max_length=30
+            )
+
+            self.add_item(self.group)
+
+        self.reason = discord.ui.TextInput(
+            label="Důvod změny",
+            style=discord.TextStyle.paragraph,
+            max_length=300
+        )
+
+        self.add_item(self.reason)
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not shift_management_allowed(i):
+            return await respond(i, "❌ Pouze vedení.")
+
+        try:
+
+            u = int(self.member_id.value.strip())
+
+            if not 0 < u < 2**63:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i, "❌ Neplatné Discord ID."
+            )
+
+        guild = i.guild
+        g = guild.id
+        promoted = []
+
+        reason = self.reason.value.strip()
+
+        if not reason:
+            return await respond(i, "❌ Zadej důvod.")
+
+        async with planned_shift_lock(g, self.shift_id):
+
+            now = int(time.time())
+
+            shift = planned_shift(g, self.shift_id)
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or now >= shift["starts_at"]
+                or shift["economy_session_id"] is not None
+            ):
+
+                return await respond(
+                    i, "❌ Směnu už nelze upravovat."
+                )
+
+            registration = shift_employee_registration(
+                g, self.shift_id, u
+            )
+
+            active = (
+                registration
+                and registration["status"] in (
+                    "registered",
+                    "confirmed",
+                    "reserve"
+                )
+            )
+
+            if self.action == "add":
+
+                if active:
+
+                    return await respond(
+                        i,
+                        "❌ Zaměstnanec už je přihlášen."
+                    )
+
+                member = guild.get_member(u)
+                e = employee(g, u)
+
+                if not member or not e:
+
+                    return await respond(
+                        i,
+                        "❌ Zaměstnanec nebyl nalezen."
+                    )
+
+                group = next(
+                    (
+                        key for key in SHIFT_CAPACITY_COLUMNS
+                        if key.casefold()
+                        == self.group.value.strip().casefold()
+                    ),
+                    None
+                )
+
+                if group not in shift_employee_groups(member):
+
+                    return await respond(
+                        i,
+                        "❌ Zaměstnanec nemá odpovídající roli."
+                    )
+
+                if shift_has_absence(u, shift["starts_at"]):
+
+                    return await respond(
+                        i,
+                        "❌ Zaměstnanec má schválenou omluvenku."
+                    )
+
+                capacity = shift_capacity(shift, group)
+
+                if capacity <= 0:
+
+                    return await respond(
+                        i,
+                        "❌ Tato pozice není otevřena."
+                    )
+
+                with db:
+
+                    promoted = shift_promote_reserves(
+                        guild,
+                        self.shift_id,
+                        group
+                    )
+
+                    occupancy = shift_occupancy(
+                        g, self.shift_id
+                    )
+
+                    status = (
+                        "registered"
+                        if occupancy[group]["available"] > 0
+                        else "reserve"
+                    )
+
+                    db.execute(
+                        """
+                        INSERT INTO shift_registrations
+                        (
+                            shift_id,g,u,name,
+                            position,status,registered_at
+                        )
+                        VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(shift_id,u)
+                        DO UPDATE SET
+                            name=excluded.name,
+                            position=excluded.position,
+                            status=excluded.status,
+                            registered_at=excluded.registered_at,
+                            confirmed_at=NULL,
+                            confirmation_deadline=NULL,
+                            confirmation_message=NULL,
+                            confirmation_channel=NULL,
+                            confirmation_result=NULL,
+                            promotion_message=NULL,
+                            promotion_channel=NULL,
+                            cancelled_at=NULL,
+                            promoted_at=NULL,
+                            attendance_status=NULL,
+                            attendance_seconds=0
+                        """,
+                        (
+                            self.shift_id,
+                            g,
+                            u,
+                            e["name"],
+                            group,
+                            status,
+                            now
+                        )
+                    )
+
+                    shift_add_history(
+                        g,
+                        self.shift_id,
+                        "manual_add",
+                        f"{group} | {status} | {reason}",
+                        u=u,
+                        created_by=i.user.id
+                    )
+
+                message = (
+                    "🟢 Zaměstnanec byl přidán."
+                    if status == "registered"
+                    else "🟠 Zaměstnanec byl přidán jako náhradník."
+                )
+
+            else:
+
+                if not active:
+
+                    return await respond(
+                        i,
+                        "❌ Zaměstnanec není přihlášen."
+                    )
+
+                group = registration["position"]
+
+                with db:
+
+                    db.execute(
+                        """
+                        UPDATE shift_registrations
+                        SET status='cancelled',
+                            cancelled_at=?,
+                            confirmation_deadline=NULL,
+                            confirmation_result='withdrawn'
+                        WHERE g=? AND shift_id=? AND u=?
+                        """,
+                        (now, g, self.shift_id, u)
+                    )
+
+                    shift_add_history(
+                        g,
+                        self.shift_id,
+                        "manual_remove",
+                        reason,
+                        u=u,
+                        created_by=i.user.id
+                    )
+
+                    promoted = shift_promote_reserves(
+                        guild,
+                        self.shift_id,
+                        group
+                    )
+
+                message = "🔴 Zaměstnanec byl odebrán."
+
+        await respond(i, message)
+
+        if promoted:
+
+            await shift_notify_promoted(
+                guild,
+                self.shift_id,
+                promoted
+            )
+
+        await shift_publish(
+            guild,
+            self.shift_id
+        )
+
+
+class ShiftEmployeeActionView(SafeView):
+
+    def __init__(self, user_id, shift_id):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+        self.shift_id = shift_id
+
+    async def open_modal(self, i, action):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        await i.response.send_modal(
+            ShiftEmployeeModal(
+                self.shift_id,
+                action
+            )
+        )
+
+    @discord.ui.button(
+        label="PŘIDAT ZAMĚSTNANCE",
+        emoji="➕",
+        style=discord.ButtonStyle.success
+    )
+    async def add(self, i, b):
+
+        await self.open_modal(i, "add")
+
+    @discord.ui.button(
+        label="ODEBRAT ZAMĚSTNANCE",
+        emoji="➖",
+        style=discord.ButtonStyle.danger
+    )
+    async def remove(self, i, b):
+
+        await self.open_modal(i, "remove")
+
+
+class ShiftEmployeeSelectView(SafeView):
+
+    def __init__(self, user_id, shifts):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+
+        select = discord.ui.Select(
+            placeholder="Vyber směnu",
+            options=[
+                discord.SelectOption(
+                    label=f"#{s['id']} | {s['title']}"[:100],
+                    value=str(s["id"]),
+                    description=datetime.fromtimestamp(
+                        s["starts_at"],
+                        ZoneInfo("Europe/Prague")
+                    ).strftime("%d.%m.%Y %H:%M")
+                )
+                for s in shifts
+            ]
+        )
+
+        select.callback = self.selected
+
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift_id = int(self.children[0].values[0])
+
+        shift = planned_shift(i.guild.id, shift_id)
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["starts_at"] <= time.time()
+            or shift["economy_session_id"] is not None
+        ):
+
+            return await respond(
+                i, "❌ Směna již není dostupná."
+            )
+
+        em = shift_roster_embed(
+            i.guild.id,
+            shift_id
+        )
+
+        em.title = "👥 VANILLA | SPRÁVA ZAMĚSTNANCŮ"
+
+        await i.response.send_message(
+            embed=em,
+            view=ShiftEmployeeActionView(
+                i.user.id,
+                shift_id
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+async def shift_management_employees(i):
+
+    await defer(i)
+
+    if not shift_management_allowed(i):
+
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND status='open'
+        AND starts_at>?
+        AND economy_session_id IS NULL
+        ORDER BY starts_at
+        LIMIT 25
+        """,
+        (i.guild.id, int(time.time()))
+    ).fetchall()
+
+    if not shifts:
+
+        return await respond(
+            i,
+            "❌ Žádná dostupná směna."
+        )
+
+    await i.followup.send(
+        "👥 Vyber směnu pro správu zaměstnanců:",
+        view=ShiftEmployeeSelectView(
+            i.user.id,
+            shifts
+        ),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | UZAVRENI PRIHLASOVANI
+# ==========================================
+
+class ShiftRegistrationControlView(SafeView):
+
+    def __init__(self, user_id, shift_id):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+        self.shift_id = shift_id
+
+    async def change_status(self, i, closed):
+
+        await defer(i)
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        guild = i.guild
+        g = guild.id
+
+        async with planned_shift_lock(g, self.shift_id):
+
+            shift = planned_shift(g, self.shift_id)
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or time.time() >= shift["starts_at"]
+            ):
+
+                return await respond(
+                    i,
+                    "❌ Přihlašování již nelze upravovat."
+                )
+
+            if bool(shift["registration_closed"]) == closed:
+
+                return await respond(
+                    i,
+                    "⚠️ Přihlašování již má tento stav."
+                )
+
+            with db:
+
+                db.execute(
+                    """
+                    UPDATE planned_shifts
+                    SET registration_closed=?
+                    WHERE g=? AND id=?
+                    """,
+                    (
+                        int(closed),
+                        g,
+                        self.shift_id
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    self.shift_id,
+                    (
+                        "registration_closed"
+                        if closed
+                        else "registration_reopened"
+                    ),
+                    (
+                        "Vedení uzavřelo přihlašování."
+                        if closed
+                        else "Vedení otevřelo přihlašování."
+                    ),
+                    created_by=i.user.id
+                )
+
+        self.stop()
+
+        message = (
+            "🔒 Přihlašování bylo uzavřeno."
+            if closed
+            else "🔓 Přihlašování bylo znovu otevřeno."
+        )
+
+        await respond(i, message)
+
+        try:
+
+            await i.message.edit(
+                content=message,
+                embed=None,
+                view=None
+            )
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "Aktualizace spravy prihlasovani"
+            )
+
+        await shift_publish(
+            guild,
+            self.shift_id
+        )
+
+    @discord.ui.button(
+        label="UZAVŘÍT PŘIHLAŠOVÁNÍ",
+        emoji="🔒",
+        style=discord.ButtonStyle.danger
+    )
+    async def close_registration(self, i, b):
+
+        await self.change_status(i, True)
+
+    @discord.ui.button(
+        label="OTEVŘÍT PŘIHLAŠOVÁNÍ",
+        emoji="🔓",
+        style=discord.ButtonStyle.success
+    )
+    async def open_registration(self, i, b):
+
+        await self.change_status(i, False)
+
+
+class ShiftRegistrationControlSelect(SafeView):
+
+    def __init__(self, user_id, shifts):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+
+        select = discord.ui.Select(
+            placeholder="Vyber směnu",
+            options=[
+                discord.SelectOption(
+                    label=f"#{s['id']} | {s['title']}"[:100],
+                    value=str(s["id"]),
+                    description=(
+                        "Přihlašování uzavřeno"
+                        if s["registration_closed"]
+                        else "Přihlašování otevřeno"
+                    ),
+                    emoji=(
+                        "🔒"
+                        if s["registration_closed"]
+                        else "🔓"
+                    )
+                )
+                for s in shifts
+            ]
+        )
+
+        select.callback = self.selected
+
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift_id = int(
+            self.children[0].values[0]
+        )
+
+        shift = planned_shift(
+            i.guild.id,
+            shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or time.time() >= shift["starts_at"]
+        ):
+
+            return await respond(
+                i,
+                "❌ Směna již není dostupná."
+            )
+
+        closed = bool(
+            shift["registration_closed"]
+        )
+
+        em = discord.Embed(
+            title="🔒 VANILLA | SPRÁVA PŘIHLAŠOVÁNÍ",
+            description=f"**{shift['title']}**",
+            color=0xE74C3C if closed else 0x2ECC71
+        )
+
+        em.add_field(
+            name="📅 Příchod na směnu",
+            value=f"<t:{shift['starts_at']}:f>",
+            inline=False
+        )
+
+        em.add_field(
+            name="📌 Stav přihlašování",
+            value=(
+                "🔴 UZAVŘENO"
+                if closed
+                else "🟢 OTEVŘENO"
+            ),
+            inline=False
+        )
+
+        em.add_field(
+            name="ℹ️ Informace",
+            value=(
+                "Stávající registrace a náhradníci "
+                "zůstávají zachováni."
+            ),
+            inline=False
+        )
+
+        em.set_footer(
+            text="Vanilla Unicorn | Shift Manager"
+        )
+
+        view = ShiftRegistrationControlView(
+            i.user.id,
+            shift_id
+        )
+
+        view.close_registration.disabled = closed
+        view.open_registration.disabled = not closed
+
+        await i.response.send_message(
+            embed=em,
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+async def shift_management_registration(i):
+
+    await defer(i)
+
+    if not shift_management_allowed(i):
+
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND status='open'
+        AND starts_at>?
+        ORDER BY starts_at
+        LIMIT 25
+        """,
+        (
+            i.guild.id,
+            int(time.time())
+        )
+    ).fetchall()
+
+    if not shifts:
+
+        return await respond(
+            i,
+            "❌ Žádná dostupná směna."
+        )
+
+    await i.followup.send(
+        "🔒 Vyber směnu pro správu přihlašování:",
+        view=ShiftRegistrationControlSelect(
+            i.user.id,
+            shifts
+        ),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | ZRUSENI SMENY
+# ==========================================
+
+def shift_cancel_reason(g, shift_id):
+
+    row = one(
+        """
+        SELECT description FROM shift_history
+        WHERE g=? AND shift_id=?
+        AND action='shift_cancelled'
+        ORDER BY id DESC LIMIT 1
+        """,
+        (g, shift_id)
+    )
+
+    return row["description"] if row else "Neuvedeno"
+
+
+async def shift_send_cancel_notice(guild, shift_id):
+
+    async with planned_shift_lock(guild.id, shift_id):
+
+        shift = planned_shift(guild.id, shift_id)
+
+        if not shift or shift["status"] != "cancelled":
+            return False
+
+        if shift["thanks_message"]:
+            return True
+
+        ch = guild.get_channel(
+            SHIFT_ANNOUNCEMENT_CHANNEL
+        )
+
+        if not isinstance(ch, discord.TextChannel):
+            return False
+
+        marker = f"Vanilla Unicorn | Zruseni #{shift_id}"
+
+        async for msg in ch.history(
+            limit=None,
+            after=datetime.fromtimestamp(
+                shift["closed_at"] - 60,
+                tz=ZoneInfo("UTC")
+            )
+        ):
+
+            if msg.author.id != bot.user.id:
+                continue
+
+            if any(
+                em.footer.text == marker
+                for em in msg.embeds
+            ):
+
+                write(
+                    """
+                    UPDATE planned_shifts
+                    SET thanks_message=?
+                    WHERE g=? AND id=?
+                    """,
+                    (msg.id, guild.id, shift_id)
+                )
+
+                return True
+
+        em = discord.Embed(
+            title="❌ VANILLA | SMĚNA ZRUŠENA",
+            description=f"**{shift['title']}**",
+            color=0xE74C3C
+        )
+
+        em.add_field(
+            name="📅 Původní termín",
+            value=f"<t:{shift['starts_at']}:f>",
+            inline=False
+        )
+
+        em.add_field(
+            name="📌 Stav",
+            value="🔴 ZRUŠENO",
+            inline=False
+        )
+
+        em.add_field(
+            name="ℹ️ Informace",
+            value=(
+                "Dnešní plánovaná směna byla zrušena."
+                if datetime.fromtimestamp(
+                    shift["starts_at"],
+                    ZoneInfo("Europe/Prague")
+                ).date() == datetime.now(
+                    ZoneInfo("Europe/Prague")
+                ).date()
+                else "Plánovaná směna byla zrušena."
+            ),
+            inline=False
+        )
+
+        em.add_field(
+            name="👑 Vedení podniku",
+            value=(
+                f"Majitel: {SHIFT_OWNER_NAME}\n"
+                f"Spolumajitelka: {SHIFT_COOWNER_NAME}"
+            ),
+            inline=False
+        )
+
+        em.set_footer(text=marker)
+
+        users = [
+            discord.Object(id=r["u"])
+            for r in shift_registrations(
+                guild.id, shift_id
+            )
+            if r["status"] in (
+                "registered",
+                "confirmed",
+                "reserve"
+            )
+        ]
+
+        content = " ".join(
+            u.mention for u in users
+        )
+
+        if len(content) > 2000 or len(users) > 100:
+
+            team = role(guild, "Vanilla Tým")
+
+            content = team.mention if team else None
+
+            mentions = discord.AllowedMentions(
+                everyone=False,
+                users=False,
+                roles=[team] if team else False,
+                replied_user=False
+            )
+
+        else:
+
+            mentions = discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=users,
+                replied_user=False
+            )
+
+        msg = await ch.send(
+            content=content or None,
+            embed=em,
+            allowed_mentions=mentions
+        )
+
+        write(
+            """
+            UPDATE planned_shifts
+            SET thanks_message=?
+            WHERE g=? AND id=?
+            """,
+            (msg.id, guild.id, shift_id)
+        )
+
+        return True
+
+
+def shift_cancel_archive(g, shift_id):
+
+    shift = planned_shift(g, shift_id)
+
+    registrations = shift_registrations(
+        g, shift_id
+    )
+
+    em = discord.Embed(
+        title=f"📁 VANILLA | ZRUŠENÁ SMĚNA #{shift_id}",
+        description=f"**{shift['title']}**",
+        color=0xE74C3C
+    )
+
+    fields = [
+        (
+            "📌 Stav",
+            "🔴 ZRUŠENO"
+        ),
+        (
+            "📅 Původní termín",
+            f"<t:{shift['starts_at']}:f>"
+        ),
+        (
+            "🕒 Zrušeno",
+            f"<t:{shift['closed_at']}:f>"
+        ),
+        (
+            "👑 Zrušil",
+            f"<@{shift['closed_by']}>"
+        ),
+        (
+            "📝 Důvod",
+            shift_cancel_reason(g, shift_id)[:1000]
+        ),
+        (
+            "👥 Evidované registrace",
+            str(len(registrations))
+        ),
+        (
+            "📊 Docházka",
+            "Nevyhodnocuje se – směna byla zrušena."
+        )
+    ]
+
+    for name, value in fields:
+
+        em.add_field(
+            name=name,
+            value=value,
+            inline=False
+        )
+
+    em.set_footer(
+        text=f"Vanilla Unicorn | Archiv #{shift_id}"
+    )
+
+    embeds = [em]
+
+    labels = {
+        "registered": "Přihlášen",
+        "confirmed": "Potvrzen",
+        "reserve": "Náhradník",
+        "cancelled": "Odhlášen",
+        "declined": "Odmítl účast",
+        "expired": "Nepotvrdil účast"
+    }
+
+    for start in range(0, len(registrations), 10):
+
+        page = discord.Embed(
+            title=f"👥 Registrace | Směna #{shift_id}",
+            color=COLOR
+        )
+
+        for r in registrations[start:start + 10]:
+
+            page.add_field(
+                name=r["name"][:100],
+                value=(
+                    f"<@{r['u']}>\n"
+                    f"Pozice: {r['position']}\n"
+                    f"Stav: {labels.get(r['status'], r['status'])}"
+                ),
+                inline=False
+            )
+
+        page.set_footer(
+            text=(
+                f"Vanilla Unicorn | Archiv #{shift_id}"
+                f" | Registrace {start // 10 + 1}"
+            )
+        )
+
+        embeds.append(page)
+
+    return embeds
+
+
+class ShiftCancelModal(discord.ui.Modal):
+
+    def __init__(self, shift_id):
+
+        super().__init__(
+            title="Vanilla | Potvrzení zrušení"
+        )
+
+        self.shift_id = shift_id
+
+        self.reason = discord.ui.TextInput(
+            label="Důvod zrušení směny",
+            style=discord.TextStyle.paragraph,
+            max_length=500
+        )
+
+        self.confirmation = discord.ui.TextInput(
+            label="Pro potvrzení napiš ZRUŠIT",
+            max_length=10
+        )
+
+        self.add_item(self.reason)
+        self.add_item(self.confirmation)
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not shift_management_allowed(i):
+
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        if self.confirmation.value.strip().upper() != "ZRUŠIT":
+
+            return await respond(
+                i, "❌ Zrušení nebylo potvrzeno."
+            )
+
+        reason = self.reason.value.strip()
+
+        if not reason:
+
+            return await respond(
+                i, "❌ Zadej důvod zrušení."
+            )
+
+        g = i.guild.id
+
+        async with planned_shift_lock(g, self.shift_id):
+
+            shift = planned_shift(g, self.shift_id)
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or shift["economy_session_id"] is not None
+                or shift["starts_at"] <= time.time()
+            ):
+
+                return await respond(
+                    i,
+                    "❌ Tuto směnu již nelze zrušit."
+                )
+
+            now = int(time.time())
+
+            with db:
+
+                db.execute(
+                    """
+                    UPDATE planned_shifts
+                    SET status='cancelled',
+                        registration_closed=1,
+                        closed_at=?,
+                        closed_by=?
+                    WHERE g=? AND id=?
+                    """,
+                    (
+                        now,
+                        i.user.id,
+                        g,
+                        self.shift_id
+                    )
+                )
+
+                shift_add_history(
+                    g,
+                    self.shift_id,
+                    "shift_cancelled",
+                    reason,
+                    created_by=i.user.id
+                )
+
+        await respond(
+            i,
+            "✅ Směna byla zrušena. "
+            "Probíhá automatická archivace a úklid."
+        )
+
+        try:
+
+            await shift_finalize_closed(
+                i.guild,
+                self.shift_id
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Archivace zrusene smeny %s",
+                self.shift_id
+            )
+
+
+class ShiftCancelConfirmView(SafeView):
+
+    def __init__(self, user_id, shift_id):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+        self.shift_id = shift_id
+
+    @discord.ui.button(
+        label="POTVRDIT ZRUŠENÍ",
+        emoji="❌",
+        style=discord.ButtonStyle.danger
+    )
+    async def confirm(self, i, b):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        await i.response.send_modal(
+            ShiftCancelModal(self.shift_id)
+        )
+
+    @discord.ui.button(
+        label="ZPĚT",
+        emoji="↩️",
+        style=discord.ButtonStyle.secondary
+    )
+    async def back(self, i, b):
+
+        if i.user.id != self.user_id:
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        self.stop()
+
+        await i.response.edit_message(
+            content="Zrušení směny nebylo provedeno.",
+            embed=None,
+            view=None
+        )
+
+
+class ShiftCancelSelectView(SafeView):
+
+    def __init__(self, user_id, shifts):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+
+        select = discord.ui.Select(
+            placeholder="Vyber směnu ke zrušení",
+            options=[
+                discord.SelectOption(
+                    label=f"#{s['id']} | {s['title']}"[:100],
+                    value=str(s["id"]),
+                    description=datetime.fromtimestamp(
+                        s["starts_at"],
+                        ZoneInfo("Europe/Prague")
+                    ).strftime("%d.%m.%Y %H:%M")
+                )
+                for s in shifts
+            ]
+        )
+
+        select.callback = self.selected
+
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift_id = int(
+            self.children[0].values[0]
+        )
+
+        shift = planned_shift(
+            i.guild.id, shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["economy_session_id"] is not None
+            or shift["starts_at"] <= time.time()
+        ):
+
+            return await respond(
+                i, "❌ Směnu nelze zrušit."
+            )
+
+        em = discord.Embed(
+            title="❌ VANILLA | ZRUŠENÍ SMĚNY",
+            description=(
+                f"**{shift['title']}**\n\n"
+                f"📅 <t:{shift['starts_at']}:f>\n\n"
+                "⚠️ Opravdu chceš zrušit tuto směnu?\n\n"
+                "Zaměstnanci budou informováni "
+                "a směna bude archivována."
+            ),
+            color=0xE74C3C
+        )
+
+        await i.response.send_message(
+            embed=em,
+            view=ShiftCancelConfirmView(
+                i.user.id,
+                shift_id
+            ),
+            ephemeral=True
+        )
+
+
+async def shift_management_cancel(i):
+
+    await defer(i)
+
+    if not shift_management_allowed(i):
+
+        return await respond(
+            i, "❌ Pouze vedení."
+        )
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=? AND status='open'
+        AND economy_session_id IS NULL
+        AND starts_at>?
+        ORDER BY starts_at
+        LIMIT 25
+        """,
+        (
+            i.guild.id,
+            int(time.time())
+        )
+    ).fetchall()
+
+    if not shifts:
+
+        return await respond(
+            i, "❌ Žádná směna dostupná ke zrušení."
+        )
+
+    await i.followup.send(
+        "❌ Vyber směnu, kterou chceš zrušit:",
+        view=ShiftCancelSelectView(
+            i.user.id,
+            shifts
+        ),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | HISTORIE SMEN
+# ==========================================
+
+class ShiftHistorySelectView(SafeView):
+
+    def __init__(self, user_id, shifts):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+
+        select = discord.ui.Select(
+            placeholder="Vyber směnu z historie",
+            options=[
+                discord.SelectOption(
+                    label=f"#{s['id']} | {s['title']}"[:100],
+                    value=str(s["id"]),
+                    emoji=(
+                        "🟢"
+                        if s["status"] == "closed"
+                        else "🔴"
+                    ),
+                    description=(
+                        datetime.fromtimestamp(
+                            s["starts_at"],
+                            ZoneInfo("Europe/Prague")
+                        ).strftime("%d.%m.%Y %H:%M")
+                        + (
+                            " | Dokončena"
+                            if s["status"] == "closed"
+                            else " | Zrušena"
+                        )
+                    )
+                )
+                for s in shifts
+            ]
+        )
+
+        select.callback = self.selected
+
+        self.add_item(select)
+
+    async def selected(self, i):
+
+        await defer(i)
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_read_allowed(i)
+        ):
+
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift_id = int(
+            self.children[0].values[0]
+        )
+
+        shift = planned_shift(
+            i.guild.id, shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] not in (
+                "closed", "cancelled"
+            )
+        ):
+
+            return await respond(
+                i, "❌ Směna nebyla nalezena."
+            )
+
+        embeds = shift_archive_embeds(
+            i.guild.id,
+            shift_id
+        )
+
+        if not embeds:
+
+            return await respond(
+                i, "❌ Historie není dostupná."
+            )
+
+        for em in embeds:
+
+            await i.followup.send(
+                embed=em,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+
+        if shift["history_message"]:
+
+            url = (
+                f"https://discord.com/channels/"
+                f"{i.guild.id}/"
+                f"{SHIFT_HISTORY_CHANNEL}/"
+                f"{shift['history_message']}"
+            )
+
+            await respond(
+                i,
+                f"📁 [Otevřít původní archiv směny]({url})"
+            )
+
+
+async def shift_management_history(i):
+
+    await defer(i)
+
+    if not shift_management_read_allowed(i):
+
+        return await respond(
+            i, "❌ Nemáš oprávnění."
+        )
+
+    shifts = db.execute(
+        """
+        SELECT * FROM planned_shifts
+        WHERE g=?
+        AND status IN ('closed', 'cancelled')
+        ORDER BY closed_at DESC, id DESC
+        LIMIT 25
+        """,
+        (i.guild.id,)
+    ).fetchall()
+
+    if not shifts:
+
+        return await respond(
+            i,
+            "📁 Zatím není evidována žádná "
+            "dokončená ani zrušená směna."
+        )
+
+    counts = one(
+        """
+        SELECT
+            COUNT(*) AS total,
+            SUM(
+                CASE WHEN status='closed'
+                THEN 1 ELSE 0 END
+            ) AS completed,
+            SUM(
+                CASE WHEN status='cancelled'
+                THEN 1 ELSE 0 END
+            ) AS cancelled
+        FROM planned_shifts
+        WHERE g=?
+        AND status IN ('closed', 'cancelled')
+        """,
+        (i.guild.id,)
+    )
+
+    em = discord.Embed(
+        title="📁 VANILLA | HISTORIE SMĚN",
+        description=(
+            "Vyber směnu, jejíž historii "
+            "chceš zobrazit."
+        ),
+        color=COLOR
+    )
+
+    em.add_field(
+        name="📊 Celkem směn",
+        value=str(counts["total"])
+    )
+
+    em.add_field(
+        name="🟢 Dokončené",
+        value=str(counts["completed"] or 0)
+    )
+
+    em.add_field(
+        name="🔴 Zrušené",
+        value=str(counts["cancelled"] or 0)
+    )
+
+    em.add_field(
+        name="📋 Dostupné směny",
+        value=(
+            f"Zobrazeno {len(shifts)} "
+            "nejnovějších směn."
+        ),
+        inline=False
+    )
+
+    em.set_footer(
+        text="Vanilla Unicorn | Historie směn"
+    )
+
+    await i.followup.send(
+        embed=em,
+        view=ShiftHistorySelectView(
+            i.user.id,
+            shifts
+        ),
+        ephemeral=True
+    )
+
+
+
+# ==========================================
+# VANILLA | UPRAVA KAPACITY EXISTUJICI SMENY
+# ==========================================
+
+class ShiftEditOptionsView(SafeView):
+
+    def __init__(self, user_id, shift_id):
+
+        super().__init__(timeout=180)
+
+        self.user_id = user_id
+        self.shift_id = shift_id
+
+    async def open_editor(self, i, capacity):
+
+        if (
+            i.user.id != self.user_id
+            or not shift_management_allowed(i)
+        ):
+            return await respond(
+                i, "❌ Nemáš oprávnění."
+            )
+
+        shift = planned_shift(
+            i.guild.id, self.shift_id
+        )
+
+        if (
+            not shift
+            or shift["status"] != "open"
+            or shift["economy_session_id"] is not None
+            or shift["starts_at"] <= time.time()
+        ):
+            return await respond(
+                i, "❌ Směnu už nelze upravit."
+            )
+
+        if capacity:
+            await i.response.send_modal(
+                ShiftEditCapacityModal(shift)
+            )
+        else:
+            await i.response.send_modal(
+                ShiftEditModal(shift)
+            )
+
+    @discord.ui.button(
+        label="UPRAVIT INFORMACE",
+        emoji="📝",
+        style=discord.ButtonStyle.primary
+    )
+    async def details(self, i, b):
+
+        await self.open_editor(i, False)
+
+    @discord.ui.button(
+        label="UPRAVIT KAPACITU",
+        emoji="👥",
+        style=discord.ButtonStyle.success
+    )
+    async def capacity(self, i, b):
+
+        await self.open_editor(i, True)
+
+
+class ShiftEditCapacityModal(discord.ui.Modal):
+
+    def __init__(self, shift):
+
+        super().__init__(
+            title="Vanilla | Úprava kapacity"
+        )
+
+        self.original = dict(shift)
+        self.shift_id = shift["id"]
+        self.inputs = {}
+
+        for group, column in SHIFT_CAPACITY_COLUMNS.items():
+
+            item = discord.ui.TextInput(
+                label=f"Počet: {group}",
+                default=str(shift[column]),
+                max_length=2,
+                required=True
+            )
+
+            self.inputs[group] = item
+            self.add_item(item)
+
+    async def on_submit(self, i):
+
+        await defer(i)
+
+        if not shift_management_allowed(i):
+
+            return await respond(
+                i, "❌ Pouze vedení."
+            )
+
+        try:
+
+            capacities = {
+                group: int(item.value.strip())
+                for group, item in self.inputs.items()
+            }
+
+            if any(
+                n < 0 or n > 50
+                for n in capacities.values()
+            ):
+                raise ValueError()
+
+            if sum(capacities.values()) == 0:
+                raise ValueError()
+
+        except ValueError:
+
+            return await respond(
+                i,
+                "❌ Zadej čísla od 0 do 50. "
+                "Celková kapacita musí být větší než 0."
+            )
+
+        g = i.guild.id
+        promoted = []
+
+        async with planned_shift_lock(g, self.shift_id):
+
+            shift = planned_shift(g, self.shift_id)
+
+            if (
+                not shift
+                or shift["status"] != "open"
+                or shift["economy_session_id"] is not None
+                or shift["starts_at"] <= time.time()
+            ):
+                return await respond(
+                    i, "❌ Směnu už nelze upravit."
+                )
+
+            if any(
+                shift[column] != self.original[column]
+                for column in SHIFT_CAPACITY_COLUMNS.values()
+            ):
+                return await respond(
+                    i,
+                    "⚠️ Kapacita se mezitím změnila. "
+                    "Otevři nový formulář."
+                )
+
+            occupancy = shift_occupancy(
+                g, self.shift_id
+            )
+
+            for group, amount in capacities.items():
+
+                occupied = occupancy[group]["occupied"]
+
+                if amount < occupied:
+
+                    return await respond(
+                        i,
+                        f"❌ {group}: již je přihlášeno "
+                        f"{occupied} zaměstnanců. "
+                        "Nejdříve uprav registrace."
+                    )
+
+            changes = [
+                f"{group}: {shift[column]} → {capacities[group]}"
+                for group, column in SHIFT_CAPACITY_COLUMNS.items()
+                if shift[column] != capacities[group]
+            ]
+
+            if not changes:
+
+                return await respond(
+                    i, "ℹ️ Kapacita zůstala stejná."
+                )
+
+            try:
+
+                with db:
+
+                    db.execute(
+                        """
+                        UPDATE planned_shifts
+                        SET security_capacity=?,
+                            barman_capacity=?,
+                            dancer_capacity=?,
+                            dj_capacity=?
+                        WHERE g=? AND id=?
+                        """,
+                        (
+                            capacities["Security"],
+                            capacities["Barman"],
+                            capacities["Tanečnice"],
+                            capacities["DJ"],
+                            g,
+                            self.shift_id
+                        )
+                    )
+
+                    shift_add_history(
+                        g,
+                        self.shift_id,
+                        "edited",
+                        "Úprava kapacity: " + ", ".join(changes),
+                        created_by=i.user.id
+                    )
+
+                    for group in capacities:
+
+                        if capacities[group] > occupancy[group]["capacity"]:
+
+                            promoted.extend(
+                                shift_promote_reserves(
+                                    i.guild,
+                                    self.shift_id,
+                                    group
+                                )
+                            )
+
+            except Exception:
+
+                logging.exception(
+                    "Uprava kapacity smeny"
+                )
+
+                return await respond(
+                    i,
+                    "❌ Kapacitu se nepodařilo uložit."
+                )
+
+        await respond(
+            i,
+            "✅ Kapacita směny byla upravena.\n\n"
+            + "\n".join(changes)
+            + f"\n\n👥 Povolaní náhradníci: {len(promoted)}"
+        )
+
+        if promoted:
+
+            await shift_notify_promoted(
+                i.guild,
+                self.shift_id,
+                promoted
+            )
+
+        await shift_publish(
+            i.guild,
+            self.shift_id
+        )
+
+    async def on_error(self, i, error):
+
+        logging.error(
+            "Uprava kapacity smeny",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__
+            )
+        )
+
+        await respond(
+            i, "❌ Chyba. Zkontroluj Railway logy."
         )
 
 
