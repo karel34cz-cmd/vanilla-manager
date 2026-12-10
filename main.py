@@ -107,7 +107,7 @@ SHIFT_CONFIRM_BEFORE = 3600
 SHIFT_CONFIRM_TIMEOUT = 2700
 
 SHIFT_OWNER_NAME = "Nico Varle"
-SHIFT_COOWNER_NAME = "Charlotte Blake"
+SHIFT_COOWNER_NAME = ""
 
 
 db.execute("""
@@ -674,8 +674,13 @@ async def refresh(g, u):
 # ==========================================
 
 async def folder(g, m, name):
+    if career_dismissed(g.id,m.id):
+        e = employee(g.id,m.id)
+        return g.get_channel(e["channel"] or 0) if e else None
 
     e = employee(g.id, m.id)
+    if career_dismissed(g.id,m.id):
+        return g.get_channel(e["channel"] or 0) if e else None
 
 
     roles = {r.name.casefold() for r in m.roles}
@@ -1509,6 +1514,13 @@ class WorkView(SafeView):
             ),
             ephemeral=True
         )
+
+    @discord.ui.button(label="MOJE AKTIVITA", emoji="🏆", custom_id="vm2:activity", row=2)
+    async def activity(self, i, b):
+        e = target(i)
+        if not e or e['u'] != i.user.id:
+            return await respond(i, 'Pouze vlastník složky.')
+        await activity_show(i)
 
     @discord.ui.button(
         label="VYPLATIT",
@@ -15665,6 +15677,12 @@ class ShiftEditCapacityModal(discord.ui.Modal):
 
 
 # VANILLA | NEAKTIVITA A ZMENA POZICE
+WEEK_CHANNEL=1580731372547604480
+RANK_CHANNEL=1580730359270613143
+REWARD_CHANNEL=1580730406515376259
+INACTIVE_CHANNEL=1580730447158186064
+CAREER_CHANNEL=1580730489638223952
+ACTIVITY_HISTORY_CHANNEL=1580730517261914182
 from datetime import time as clock_time
 
 with db:
@@ -15704,7 +15722,7 @@ async def vanilla_inactivity():
             if target_level == 3:
                 await m.send(embed=em)
             else:
-                ch = g.get_channel(SHIFT_MANAGEMENT_CHANNEL)
+                ch = g.get_channel(INACTIVE_CHANNEL)
                 if not ch:
                     continue
                 if target_level == 14:
@@ -15726,13 +15744,16 @@ async def vanilla_start_inactivity():
 @bot.tree.command(name='zmenit_pozici', description='Povýší nebo degraduje zaměstnance.')
 @discord.app_commands.choices(pozice=[discord.app_commands.Choice(name=n,value=n) for n in RATES])
 async def vanilla_change_position(i: discord.Interaction, clen: discord.Member, pozice: str):
-    await defer(i)
+    await career_change(i, clen, pozice)
+
+async def career_change(i, clen, pozice):
+    if not i.response.is_done(): await defer(i)
     if not i.guild or i.guild.id != SERVER_ID or not owner(i.user):
         return await respond(i,'Pouze vedení.')
     g = i.guild
     async with lock(g.id,clen.id):
         e = employee(g.id,clen.id)
-        if not e or owner(clen) or clen.bot:
+        if not e or owner(clen) or clen.bot or career_dismissed(g.id,clen.id):
             return await respond(i,'Nelze změnit pozici tohoto člena.')
         if e['started']:
             return await respond(i,'Nejdříve ukonči pracovní dobu zaměstnance.')
@@ -15760,8 +15781,9 @@ async def vanilla_change_position(i: discord.Interaction, clen: discord.Member, 
         except discord.HTTPException:
             logging.exception('Změna pracovní pozice')
             return await respond(i,'Změna nebyla dokončena. Zkontroluj role a oprávnění; část změn již mohla proběhnout.')
+        write('INSERT INTO career_history(g,u,actor,detail,stamp) VALUES(?,?,?,?,?)',(g.id,clen.id,i.user.id,f'{old} → {pozice}',int(time.time())))
         em = discord.Embed(title='🦄 VANILLA | ZMĚNA POZICE',description=f'{clen.mention}\n{old} → {pozice}\nNová sazba: {money(RATES[pozice])}/h\nZměnil: {i.user.mention}',color=COLOR)
-        for ch in (g.get_channel(employee(g.id,clen.id)['channel']),g.get_channel(SHIFT_MANAGEMENT_CHANNEL)):
+        for ch in (g.get_channel(employee(g.id,clen.id)['channel']),g.get_channel(ACTIVITY_HISTORY_CHANNEL)):
             if ch:
                 try: await ch.send(embed=em)
                 except discord.HTTPException: logging.exception('Oznámení změny pozice')
@@ -15809,12 +15831,12 @@ class ActivityRewardView(discord.ui.View):
     @discord.ui.select(placeholder='Vyber odměnu',options=[discord.SelectOption(label=f'{p} bodů — {money(a)}',value=str(p)) for p,a in ACTIVITY_REWARDS.items()])
     async def reward(self,i,select):
         await defer(i)
-        if not i.guild or not employee(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
+        if not i.guild or not employee(i.guild.id,i.user.id) or career_dismissed(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
         p=int(select.values[0]); g=i.guild.id; u=i.user.id
         with db:
             if activity_balance(g,u)<p: return await respond(i,'Nemáš dostatek bodů.')
             rid=db.execute('INSERT INTO activity_rewards(g,u,points,amount,stamp) VALUES(?,?,?,?,?)',(g,u,p,ACTIVITY_REWARDS[p],int(time.time()))).lastrowid
-        ch=i.guild.get_channel(SHIFT_MANAGEMENT_CHANNEL)
+        ch=i.guild.get_channel(REWARD_CHANNEL)
         if ch:
             try: await ch.send(f'🎁 Žádost #{rid}: {i.user.mention} — {money(ACTIVITY_REWARDS[p])}. Vedení: /aktivita_odmena')
             except discord.HTTPException: logging.exception('Oznámení odměny')
@@ -15822,7 +15844,10 @@ class ActivityRewardView(discord.ui.View):
 
 @bot.tree.command(name='moje_aktivita',description='Body a odměny zaměstnance')
 async def activity_me(i:discord.Interaction):
-    if not i.guild or not employee(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
+    await activity_show(i)
+
+async def activity_show(i):
+    if not i.guild or not employee(i.guild.id,i.user.id) or career_dismissed(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
     await i.response.send_message(f'🦄 VANILLA | MOJE AKTIVITA\nBody: {activity_balance(i.guild.id,i.user.id)}',view=ActivityRewardView(),ephemeral=True)
 
 @bot.tree.command(name='aktivita_odmena',description='Schválí nebo zamítne žádost o odměnu')
@@ -15840,6 +15865,10 @@ async def activity_review(i:discord.Interaction, zadost:int, schvalit:bool):
             db.execute('UPDATE economy_cash SET balance=?,updated_at=?,updated_by=? WHERE g=?',(after,now,i.user.id,g))
             db.execute('INSERT INTO economy_cash_history(g,type,amount,balance_before,balance_after,description,created_by,created_at,source_key) VALUES(?,?,?,?,?,?,?,?,?)',(g,'activity_reward',r['amount'],before,after,'Odměna aktivity',i.user.id,now,f'activity:{zadost}'))
         db.execute('UPDATE activity_rewards SET status=?,reviewer=? WHERE id=?',('paid' if schvalit else 'rejected',i.user.id,zadost))
+    ch=i.guild.get_channel(ACTIVITY_HISTORY_CHANNEL)
+    if ch:
+        try: await ch.send(f"Odměna #{zadost}: {'schválena' if schvalit else 'zamítnuta'} • {i.user.mention}")
+        except discord.HTTPException: logging.exception('Historie odměny')
     await respond(i,'Odměna zaevidována v kase; peníze předej ve hře.' if schvalit else 'Zamítnuto, body uvolněny.')
 
 @tasks.loop(seconds=60)
@@ -15864,6 +15893,194 @@ async def activity_reminder_loop():
 async def activity_ready():
     if not activity_reminder_loop.is_running():activity_reminder_loop.start()
 
+
+# VANILLA | PERSONALNI PANEL A TYDENNI PREHLED
+CAREER_LADDERS = [('Zk.security','Security','Vedení Security'), ('Zk.barman','Barman','Hlavní barman')]
+
+class CareerPositionView(discord.ui.View):
+    def __init__(self, member):
+        super().__init__(timeout=120)
+        self.member=member
+        sel=discord.ui.Select(placeholder='Nová pracovní pozice', options=[discord.SelectOption(label=n) for n in RATES])
+        sel.callback=self.choose
+        self.add_item(sel)
+    async def choose(self,i):
+        await career_change(i,self.member,self.children[0].values[0])
+
+class CareerMemberView(discord.ui.View):
+    def __init__(self, action):
+        super().__init__(timeout=120)
+        self.action=action
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder='Vyber zaměstnance')
+    async def choose(self,i,sel):
+        if not owner(i.user): return await respond(i,'Pouze vedení.')
+        m=sel.values[0]
+        if not isinstance(m,discord.Member) or not employee(i.guild.id,m.id) or owner(m): return await respond(i,'Neplatný zaměstnanec.')
+        pos=position(m)[0]
+        if self.action=='change':
+            return await i.response.send_message('Vyber novou pozici:',view=CareerPositionView(m),ephemeral=True)
+        if self.action=='history':
+            return await career_history(i,m)
+        if self.action=='fire':
+            return await i.response.send_message(f'Opravdu propustit {m.mention}? Nejprve musí být vyplacena mzda.',view=CareerFireView(m.id,i.user.id),ephemeral=True)
+        if self.action=='stats':
+            rows=db.execute('SELECT kind,points FROM activity_events WHERE g=? AND u=?',(i.guild.id,m.id)).fetchall()
+            return await respond(i,f'{m.mention} | {pos} | Body: {activity_balance(i.guild.id,m.id)} | Evidované směny: {len(rows)} | Striky: '+str(one('SELECT COUNT(*) n FROM strikes WHERE g=? AND u=? AND active=1',(i.guild.id,m.id))['n']))
+        for ladder in CAREER_LADDERS:
+            if pos in ladder:
+                n=ladder.index(pos)+(1 if self.action=='up' else -1)
+                if 0<=n<len(ladder): return await career_change(i,m,ladder[n])
+        await respond(i,'Pro tuto pozici není další stupeň. Použij změnu pozice.')
+
+class CareerPanel(discord.ui.View):
+    def __init__(self): super().__init__(timeout=None)
+    @discord.ui.button(label='POVÝŠIT',style=discord.ButtonStyle.success,custom_id='career:up')
+    async def up(self,i,b): await self.pick(i,'up')
+    @discord.ui.button(label='DEGRADOVAT',style=discord.ButtonStyle.danger,custom_id='career:down')
+    async def down(self,i,b): await self.pick(i,'down')
+    @discord.ui.button(label='ZMĚNIT POZICI',custom_id='career:change')
+    async def change(self,i,b): await self.pick(i,'change')
+    @discord.ui.button(label='STATISTIKY',custom_id='career:stats')
+    async def stats(self,i,b): await self.pick(i,'stats')
+    @discord.ui.button(label='HISTORIE',custom_id='career:history',row=1)
+    async def history(self,i,b): await self.pick(i,'history')
+    @discord.ui.button(label='PROPUSTIT',style=discord.ButtonStyle.danger,custom_id='career:fire',row=1)
+    async def fire(self,i,b): await self.pick(i,'fire')
+    async def pick(self,i,action):
+        if not owner(i.user): return await respond(i,'Pouze vedení.')
+        await i.response.send_message('Vyber zaměstnance:',view=CareerMemberView(action),ephemeral=True)
+
+@bot.tree.command(name='nastavit_karieru',description='Vytvoří personální panel')
+async def career_setup(i:discord.Interaction):
+    await defer(i)
+    if not i.guild or not owner(i.user): return await respond(i,'Pouze vedení.')
+    ch=i.guild.get_channel(CAREER_CHANNEL)
+    if not ch: return await respond(i,'Kanál nenalezen.')
+    await ch.send(embed=discord.Embed(title='🦄 VANILLA | PERSONÁLNÍ MANAGEMENT',description='Vyber akci pro správu zaměstnanců.',color=COLOR),view=CareerPanel())
+    await respond(i,'Panel vytvořen.')
+
+with db:
+    db.execute('CREATE TABLE IF NOT EXISTS activity_publications (g INTEGER,kind TEXT,period TEXT,message INTEGER,PRIMARY KEY(g,kind,period))')
+
+@tasks.loop(minutes=10)
+async def activity_public_loop():
+    g=bot.get_guild(SERVER_ID)
+    if not g:return
+    now=datetime.now(ZoneInfo('Europe/Prague'))
+    rows=[(e['u'],activity_balance(g.id,e['u'])) for e in db.execute('SELECT u FROM employees WHERE g=?',(g.id,)) if g.get_member(e['u']) and not owner(g.get_member(e['u'])) and not career_dismissed(g.id,e['u'])]
+    rows.sort(key=lambda x:(-x[1],x[0]))
+    ch=g.get_channel(RANK_CHANNEL)
+    if ch:
+        em=discord.Embed(title='🏆 VANILLA | ŽEBŘÍČEK AKTIVITY',description='\n'.join(f'{j}. <@{u}> — {p} bodů' for j,(u,p) in enumerate(rows[:20],1)) or 'Zatím bez zaměstnanců.',color=COLOR)
+        old=one("SELECT message FROM activity_publications WHERE g=? AND kind='rank' AND period='current'",(g.id,))
+        try:
+            msg=await ch.fetch_message(old['message']) if old else None
+            if msg: await msg.edit(embed=em)
+        except discord.NotFound: msg=None
+        if not msg:
+            msg=await ch.send(embed=em,allowed_mentions=discord.AllowedMentions.none())
+            write("INSERT OR REPLACE INTO activity_publications VALUES(?,'rank','current',?)",(g.id,msg.id))
+    if now.weekday()!=6 or now.hour<20:return
+    period=now.strftime('%G-%V')
+    if one("SELECT 1 FROM activity_publications WHERE g=? AND kind='week' AND period=?",(g.id,period)):return
+    start=int(now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp())-6*86400
+    scores=db.execute('SELECT u,SUM(points) n FROM activity_events WHERE g=? AND stamp>=? GROUP BY u ORDER BY n DESC,u',(g.id,start)).fetchall()
+    winner=next((r for r in scores if r['n']>0 and any(u==r['u'] for u,p in rows)),None)
+    ch=g.get_channel(WEEK_CHANNEL)
+    if not ch:return
+    if winner:
+        msg=await ch.send(f"🏆 Zaměstnanec týdne: <@{winner['u']}> • {winner['n']} bodů. Odměna $75 000 čeká na schválení vedením.")
+        with db:
+            db.execute('INSERT INTO activity_rewards(g,u,points,amount,stamp) VALUES(?,?,0,75000,?)',(g.id,winner['u'],int(time.time())))
+            rid=db.execute('SELECT last_insert_rowid()').fetchone()[0]
+            db.execute("INSERT INTO activity_publications VALUES(?,'week',?,?)",(g.id,period,msg.id))
+        rc=g.get_channel(REWARD_CHANNEL)
+        if rc: await rc.send(f'🏆 Odměna zaměstnance týdne #{rid}: /aktivita_odmena')
+    else:
+        msg=await ch.send('Tento týden nebyl vybrán zaměstnanec týdne.')
+        write("INSERT INTO activity_publications VALUES(?,'week',?,?)",(g.id,period,msg.id))
+
+@bot.listen('on_ready')
+async def career_ready():
+    if not getattr(bot,'career_registered',False):
+        bot.add_view(CareerPanel())
+        bot.career_registered=True
+    if not activity_public_loop.is_running():activity_public_loop.start()
+
+
+with db:
+    db.execute("CREATE TABLE IF NOT EXISTS career_history (id INTEGER PRIMARY KEY, g INTEGER,u INTEGER,actor INTEGER,detail TEXT,stamp INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS career_dismissed (g INTEGER,u INTEGER,stamp INTEGER,PRIMARY KEY(g,u))")
+
+def career_dismissed(g,u):
+    return bool(one('SELECT 1 FROM career_dismissed WHERE g=? AND u=?',(g,u)))
+
+async def career_history(i,m):
+    rows=db.execute('SELECT * FROM career_history WHERE g=? AND u=? ORDER BY id DESC LIMIT 10',(i.guild.id,m.id)).fetchall()
+    events=db.execute('SELECT * FROM activity_events WHERE g=? AND u=? ORDER BY stamp DESC LIMIT 10',(i.guild.id,m.id)).fetchall()
+    em=discord.Embed(title='📋 VANILLA | HISTORIE',description=m.mention,color=COLOR)
+    em.add_field(name='Personální změny',value='\n'.join(f"<t:{r['stamp']}:d> • {r['detail']} • <@{r['actor']}>" for r in rows)[:1024] or 'Bez záznamů',inline=False)
+    em.add_field(name='Aktivita',value='\n'.join(f"<t:{r['stamp']}:d> • {r['kind']} • {r['points']:+d} bodů" for r in events)[:1024] or 'Bez záznamů',inline=False)
+    await i.response.send_message(embed=em,ephemeral=True)
+
+class CareerFireView(discord.ui.View):
+    def __init__(self,u,actor):
+        super().__init__(timeout=120)
+        self.u,self.actor=u,actor
+    @discord.ui.button(label='POTVRDIT PROPUŠTĚNÍ',style=discord.ButtonStyle.danger)
+    async def confirm(self,i,b):
+        await defer(i)
+        if not i.guild or i.user.id!=self.actor or not owner(i.user): return await respond(i,'Bez oprávnění.')
+        g=i.guild
+        async with lock(g.id,self.u):
+            m=await g.fetch_member(self.u)
+            e=employee(g.id,self.u)
+            if not e or owner(m) or career_dismissed(g.id,m.id): return await respond(i,'Nelze propustit.')
+            if e['started'] or e['earned']>paid(g.id,m.id): return await respond(i,'Nejdříve ukonči směnu a vyplať mzdu.')
+            if one("SELECT 1 FROM activity_rewards WHERE g=? AND u=? AND status='pending'",(g.id,m.id)): return await respond(i,'Nejdříve vyřiď čekající odměny.')
+            if one("SELECT 1 FROM shift_registrations r JOIN planned_shifts s ON s.id=r.shift_id AND s.g=r.g WHERE r.g=? AND r.u=? AND s.status='open' AND r.status IN ('registered','confirmed','reserve')",(g.id,m.id)): return await respond(i,'Nejdříve odeber zaměstnance z otevřené plánované směny.')
+            names={n.casefold() for n in RATES}|{'hl.barman','sekuriťáci','barman/ky','tanečnice.','vanilla tým'}
+            roles=[r for r in m.roles if r.name.casefold() in names]
+            if any(r.managed or r>=g.me.top_role for r in roles): return await respond(i,'Bot nemá oprávnění odebrat role.')
+            ch=g.get_channel(e['channel'] or 0)
+            try:
+                if roles: await m.remove_roles(*roles,reason='Propuštění Vanilla')
+                if ch:
+                    ow=ch.overwrites_for(m)
+                    ow.update(view_channel=False,send_messages=False,create_public_threads=False,create_private_threads=False,send_messages_in_threads=False)
+                    await ch.set_permissions(m,overwrite=ow)
+            except discord.HTTPException:
+                logging.exception('Propuštění')
+                return await respond(i,'Propuštění nedokončeno, zkontroluj role a oprávnění.')
+            with db:
+                db.execute('INSERT INTO career_dismissed VALUES(?,?,?)',(g.id,m.id,int(time.time())))
+                db.execute('INSERT INTO career_history(g,u,actor,detail,stamp) VALUES(?,?,?,?,?)',(g.id,m.id,i.user.id,'Propuštění',int(time.time())))
+            try: await m.send('Tvé zaměstnání ve Vanilla Unicorn bylo ukončeno vedením.')
+            except discord.HTTPException: pass
+            log=g.get_channel(ACTIVITY_HISTORY_CHANNEL)
+            if log:
+                try: await log.send(f'Propuštění: {m.mention} • {i.user.mention}')
+                except discord.HTTPException: logging.exception('Historie propuštění')
+            self.stop()
+            await respond(i,'Zaměstnanec propuštěn. Historie a složka zachovány pro vedení.')
+    @discord.ui.button(label='ZRUŠIT',style=discord.ButtonStyle.secondary)
+    async def cancel(self,i,b):
+        if i.user.id!=self.actor: return await respond(i,'Bez oprávnění.')
+        self.stop()
+        await i.response.edit_message(content='Propuštění zrušeno.',view=None)
+
+
+
+@bot.tree.command(name='obnovit_zamestnance',description='Obnoví propuštěného zaměstnance po ručním přidělení role')
+async def career_rehire(i:discord.Interaction,clen:discord.Member):
+    await defer(i)
+    if not i.guild or not owner(i.user): return await respond(i,'Pouze vedení.')
+    if not career_dismissed(i.guild.id,clen.id) or not position(clen)[1] or not absence_employee(clen): return await respond(i,'Nejdříve přiděl pracovní roli a Vanilla Tým.')
+    e=employee(i.guild.id,clen.id)
+    write('DELETE FROM career_dismissed WHERE g=? AND u=?',(i.guild.id,clen.id))
+    await folder(i.guild,clen,e['name'])
+    write('INSERT INTO career_history(g,u,actor,detail,stamp) VALUES(?,?,?,?,?)',(i.guild.id,clen.id,i.user.id,'Obnovení zaměstnance',int(time.time())))
+    await respond(i,'Zaměstnanec obnoven.')
 
 if __name__ == "__main__":
     
