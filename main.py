@@ -6650,8 +6650,8 @@ class EconomyCloseView(SafeView):
                         text="Vanilla Unicorn | Shift Manager"
                     )
 
-                    await worker_ch.send(embed=notice)
-
+                    await worker_ch.send(embed=notice, delete_after=300)
+                    
             except Exception:
                 logging.exception(
                     "Automaticke ukonceni smeny"
