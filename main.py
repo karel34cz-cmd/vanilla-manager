@@ -6355,6 +6355,65 @@ def economy_closing_embed(session, data, closed_at, closed_by):
 # VANILLA | POTVRZENI UZAVERKY
 # ==========================================
 
+def economy_stop_all_workers(g, now):
+
+    workers = db.execute(
+        """
+        SELECT * FROM employees
+        WHERE g=? AND started IS NOT NULL
+        """,
+        (g,)
+    ).fetchall()
+
+    stopped = []
+
+    for e in workers:
+
+        sec = max(0, now - e["started"])
+        rate = e["rate"] or 0
+        amount = sec * rate // 3600
+
+        db.execute(
+            """
+            INSERT INTO economy_shifts
+            (g,u,name,started_at,ended_at,
+            rate,seconds,amount)
+            VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (
+                g,
+                e["u"],
+                e["name"],
+                e["started"],
+                now,
+                rate,
+                sec,
+                amount
+            )
+        )
+
+        db.execute(
+            """
+            UPDATE employees
+            SET started=NULL,
+                seconds=seconds+?,
+                earned=earned+?
+            WHERE g=? AND u=?
+            """,
+            (sec, amount, g, e["u"])
+        )
+
+        stopped.append({
+            "u": e["u"],
+            "name": e["name"],
+            "seconds": sec,
+            "amount": amount
+        })
+
+    return stopped
+
+
+
 async def economy_close(i):
 
     if not strikes_allowed(i):
@@ -6417,9 +6476,9 @@ async def economy_close(i):
     em.add_field(
         name="ℹ️ Informace",
         value=(
-            "Výsledky budou přepočítány při potvrzení. "
-            "Aktivní směny se neukončí a jejich mzdy "
-            "se započítají pouze do času uzavření podniku."
+"Výsledky budou přepočítány při potvrzení. "
+"Všechny aktivní směny budou automaticky ukončeny "
+"a mzdy zaměstnanců budou uloženy do výplat."
         ),
         inline=False
     )
@@ -6479,26 +6538,31 @@ class EconomyCloseView(SafeView):
             return await respond(
                 i, "❌ Tento provoz již není aktivní."
             )
+ 
 
         now = int(time.time())
 
-        data = economy_totals(session, now)
-
-        data["cash_at_close"] = economy_cash_balance(g.id)
-        data["unpaid_at_close"] = economy_unpaid_wages(g.id)["total"]
-        data["available_at_close"] = (
-            data["cash_at_close"] - data["unpaid_at_close"]
-        )
-
-
-        em = economy_closing_embed(
-            session,
-            data,
-            now,
-            i.user.id
-        )
-
         with db:
+
+            stopped_workers = economy_stop_all_workers(
+                g.id, now
+            )
+
+            data = economy_totals(session, now)
+
+            data["cash_at_close"] = economy_cash_balance(g.id)
+            data["unpaid_at_close"] = economy_unpaid_wages(g.id)["total"]
+            data["available_at_close"] = (
+                data["cash_at_close"] - data["unpaid_at_close"]
+            )
+
+            em = economy_closing_embed(
+                session,
+                data,
+                now,
+                i.user.id
+            )
+
 
             result = db.execute(
                 """
@@ -6552,7 +6616,46 @@ class EconomyCloseView(SafeView):
             )
 
         warning = ""
+        for worker in stopped_workers:
 
+            try:
+                await refresh(g, worker["u"])
+
+                e = employee(g.id, worker["u"])
+                worker_ch = g.get_channel(e["channel"] or 0)
+
+                if worker_ch:
+
+                    notice = discord.Embed(
+                        title="🔴 VANILLA | KONEC PRACOVNÍ DOBY",
+                        description=(
+                            "Podnik byl uzavřen vedením.\n"
+                            "Tvoje pracovní doba byla "
+                            "automaticky ukončena."
+                        ),
+                        color=0xE74C3C
+                    )
+
+                    notice.add_field(
+                        name="⏱️ Odpracováno",
+                        value=duration(worker["seconds"])
+                    )
+
+                    notice.add_field(
+                        name="💰 Vyděláno",
+                        value=money(worker["amount"])
+                    )
+
+                    notice.set_footer(
+                        text="Vanilla Unicorn | Shift Manager"
+                    )
+
+                    await worker_ch.send(embed=notice)
+
+            except Exception:
+                logging.exception(
+                    "Automaticke ukonceni smeny"
+                )
         try:
 
             await ch.send(
@@ -6590,6 +6693,7 @@ class EconomyCloseView(SafeView):
         await respond(
             i,
             "✅ Večerní uzávěrka byla uložena.\n"
+            f"👥 Ukončené směny: {len(stopped_workers)}\n"
             f"📋 Provoz: #{self.session_id}\n"
             f"💵 Obrat: {money(data['total_income'])}\n"
             f"💸 Výdaje: {money(data['total_expenses'])}\n"
@@ -8571,6 +8675,9 @@ class EconomyCashAdjustModal(
         )
 
         warning = ""
+        
+
+
 
         em = discord.Embed(
             title="🏦 VANILLA | RUČNÍ ÚPRAVA KASY",
