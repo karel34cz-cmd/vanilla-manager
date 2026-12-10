@@ -104,7 +104,7 @@ SHIFT_DEFAULT_CAPACITY = {
 }
 
 SHIFT_CONFIRM_BEFORE = 3600
-SHIFT_CONFIRM_TIMEOUT = 900
+SHIFT_CONFIRM_TIMEOUT = 2700
 
 SHIFT_OWNER_NAME = "Nico Varle"
 SHIFT_COOWNER_NAME = "Charlotte Blake"
@@ -763,6 +763,9 @@ async def folder(g, m, name):
         m: discord.PermissionOverwrite(
             view_channel=True,
             send_messages=False,
+            create_public_threads=False,
+            create_private_threads=False,
+            send_messages_in_threads=False,
             read_message_history=True
         )
     }
@@ -12424,6 +12427,7 @@ def shift_evaluate_attendance(g, shift_id, closed_at):
         results[attendance] += 1
         results["total_seconds"] += seconds
 
+    activity_score_shift(g, shift_id, closed_at)
     return results
 
 
@@ -15658,6 +15662,207 @@ class ShiftEditCapacityModal(discord.ui.Modal):
             i, "❌ Chyba. Zkontroluj Railway logy."
         )
 
+
+
+# VANILLA | NEAKTIVITA A ZMENA POZICE
+from datetime import time as clock_time
+
+with db:
+    db.execute('''CREATE TABLE IF NOT EXISTS inactivity_state (
+        g INTEGER, u INTEGER, first_seen INTEGER NOT NULL,
+        last_activity INTEGER NOT NULL DEFAULT 0,
+        level INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(g,u))''')
+
+@tasks.loop(time=clock_time(18, 0, tzinfo=ZoneInfo('Europe/Prague')))
+async def vanilla_inactivity():
+    g = bot.get_guild(SERVER_ID)
+    if not g:
+        return
+    now = int(time.time())
+    for e in db.execute('SELECT * FROM employees WHERE g=?', (g.id,)).fetchall():
+        try:
+            m = g.get_member(e['u'])
+            if not m or owner(m) or not position(m)[1]:
+                continue
+            last = one('SELECT MAX(ended_at) AS n FROM economy_shifts WHERE g=? AND u=?', (g.id,m.id))['n'] or 0
+            with db:
+                db.execute('INSERT OR IGNORE INTO inactivity_state(g,u,first_seen) VALUES(?,?,?)', (g.id,m.id,now))
+            state = one('SELECT * FROM inactivity_state WHERE g=? AND u=?', (g.id,m.id))
+            activity = max(last, e['started'] or 0)
+            if activity > state['last_activity']:
+                write('UPDATE inactivity_state SET last_activity=?,level=0 WHERE g=? AND u=?', (activity,g.id,m.id))
+                level = 0
+            else:
+                level = state['level']
+            if e['started'] or shift_has_absence(m.id,now):
+                continue
+            days = (now - (activity or state['first_seen'])) // 86400
+            target_level = 14 if days >= 14 else 7 if days >= 7 else 3 if days >= 3 else 0
+            if target_level <= level:
+                continue
+            em = discord.Embed(title='⚠️ VANILLA | NEAKTIVITA', description=f'{m.mention} • {e["name"]}\nPozice: {position(m)[0]}\nNeaktivita: {days} dní\nPlatná omluvenka: Ne', color=0xF0B232)
+            if target_level == 3:
+                await m.send(embed=em)
+            else:
+                ch = g.get_channel(SHIFT_MANAGEMENT_CHANNEL)
+                if not ch:
+                    continue
+                if target_level == 14:
+                    em.add_field(name='Doporučení', value='Vedení by mělo zvážit další působení zaměstnance.')
+                await ch.send(embed=em)
+            write('UPDATE inactivity_state SET level=? WHERE g=? AND u=?', (target_level,g.id,m.id))
+        except Exception:
+            logging.exception('Kontrola neaktivity zaměstnance')
+
+@vanilla_inactivity.before_loop
+async def vanilla_inactivity_ready():
+    await bot.wait_until_ready()
+
+@bot.listen('on_ready')
+async def vanilla_start_inactivity():
+    if not vanilla_inactivity.is_running():
+        vanilla_inactivity.start()
+
+@bot.tree.command(name='zmenit_pozici', description='Povýší nebo degraduje zaměstnance.')
+@discord.app_commands.choices(pozice=[discord.app_commands.Choice(name=n,value=n) for n in RATES])
+async def vanilla_change_position(i: discord.Interaction, clen: discord.Member, pozice: str):
+    await defer(i)
+    if not i.guild or i.guild.id != SERVER_ID or not owner(i.user):
+        return await respond(i,'Pouze vedení.')
+    g = i.guild
+    async with lock(g.id,clen.id):
+        e = employee(g.id,clen.id)
+        if not e or owner(clen) or clen.bot:
+            return await respond(i,'Nelze změnit pozici tohoto člena.')
+        if e['started']:
+            return await respond(i,'Nejdříve ukonči pracovní dobu zaměstnance.')
+        old = position(clen)[0]
+        aliases = {'Hlavní barman': ('Hlavní barman','Hl.barman')}
+        new_role = next((role(g,n) for n in aliases.get(pozice,(pozice,)) if role(g,n)),None)
+        group_names = ['Vanilla Tým']
+        if 'security' in pozice.casefold(): group_names.append('Sekuriťáci')
+        if 'barman' in pozice.casefold(): group_names.append('Barman/ky')
+        if pozice == 'Tanečnice': group_names.append('Tanečnice.')
+        groups = [role(g,n) for n in group_names]
+        if not new_role or not all(groups):
+            return await respond(i,'Chybí potřebná role na serveru.')
+        managed = {n.casefold() for n in RATES} | {'hl.barman','sekuriťáci','barman/ky','tanečnice.','vanilla tým'}
+        desired = set(groups+[new_role])
+        remove = [r for r in clen.roles if r.name.casefold() in managed and r not in desired]
+        add = [r for r in desired if r not in clen.roles]
+        if any(r.managed or r >= g.me.top_role for r in remove+add):
+            return await respond(i,'Bot nemá dostatečně vysokou roli.')
+        try:
+            if add: await clen.add_roles(*add,reason=f'Změna pozice: {i.user}')
+            if remove: await clen.remove_roles(*remove,reason=f'Změna pozice: {i.user}')
+            clen = await g.fetch_member(clen.id)
+            await folder(g,clen,e['name'])
+        except discord.HTTPException:
+            logging.exception('Změna pracovní pozice')
+            return await respond(i,'Změna nebyla dokončena. Zkontroluj role a oprávnění; část změn již mohla proběhnout.')
+        em = discord.Embed(title='🦄 VANILLA | ZMĚNA POZICE',description=f'{clen.mention}\n{old} → {pozice}\nNová sazba: {money(RATES[pozice])}/h\nZměnil: {i.user.mention}',color=COLOR)
+        for ch in (g.get_channel(employee(g.id,clen.id)['channel']),g.get_channel(SHIFT_MANAGEMENT_CHANNEL)):
+            if ch:
+                try: await ch.send(embed=em)
+                except discord.HTTPException: logging.exception('Oznámení změny pozice')
+        await respond(i,f'✅ {old} → {pozice}. Výplaty zůstaly zachované.')
+
+
+# VANILLA | BODY AKTIVITY A ODMENY
+ACTIVITY_REWARDS = {50: 25000, 100: 60000, 200: 150000}
+with db:
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_events (
+        g INTEGER,u INTEGER,shift_id INTEGER,points INTEGER,kind TEXT,stamp INTEGER,
+        PRIMARY KEY(g,u,shift_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_rewards (
+        id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,points INTEGER,amount INTEGER,
+        status TEXT DEFAULT 'pending',stamp INTEGER,reviewer INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_reminders (
+        g INTEGER,shift_id INTEGER,u INTEGER,stage INTEGER,PRIMARY KEY(g,shift_id,u,stage))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_config (key TEXT PRIMARY KEY,value INTEGER)""")
+    db.execute("INSERT OR IGNORE INTO activity_config VALUES('start',?)",(int(time.time()),))
+
+def activity_balance(g,u):
+    total = 0
+    for r in db.execute('SELECT points FROM activity_events WHERE g=? AND u=? ORDER BY stamp,shift_id',(g,u)):
+        total = max(0,total+r['points'])
+    spent = one("SELECT COALESCE(SUM(points),0) n FROM activity_rewards WHERE g=? AND u=? AND status IN ('pending','paid')",(g,u))['n']
+    return max(0,total-spent)
+
+def activity_score_shift(g,shift_id,stamp):
+    shift = planned_shift(g,shift_id)
+    if shift['starts_at'] < one("SELECT value FROM activity_config WHERE key='start'")['value']:
+        return
+    for r in shift_registrations(g,shift_id):
+        a, c = r['attendance_status'],r['confirmation_result']
+        if a == 'excused' or shift_has_absence(r['u'],shift['starts_at']): pts=0
+        elif a == 'attended' and c == 'accepted': pts=10
+        elif c == 'declined': pts=2
+        elif c == 'timeout': pts=-5
+        elif c == 'accepted' and a == 'absent': pts=-15
+        else: pts=0
+        db.execute('INSERT OR IGNORE INTO activity_events VALUES(?,?,?,?,?,?)',(g,r['u'],shift_id,pts,a or 'unknown',stamp))
+
+class ActivityRewardView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+    @discord.ui.select(placeholder='Vyber odměnu',options=[discord.SelectOption(label=f'{p} bodů — {money(a)}',value=str(p)) for p,a in ACTIVITY_REWARDS.items()])
+    async def reward(self,i,select):
+        await defer(i)
+        if not i.guild or not employee(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
+        p=int(select.values[0]); g=i.guild.id; u=i.user.id
+        with db:
+            if activity_balance(g,u)<p: return await respond(i,'Nemáš dostatek bodů.')
+            rid=db.execute('INSERT INTO activity_rewards(g,u,points,amount,stamp) VALUES(?,?,?,?,?)',(g,u,p,ACTIVITY_REWARDS[p],int(time.time()))).lastrowid
+        ch=i.guild.get_channel(SHIFT_MANAGEMENT_CHANNEL)
+        if ch:
+            try: await ch.send(f'🎁 Žádost #{rid}: {i.user.mention} — {money(ACTIVITY_REWARDS[p])}. Vedení: /aktivita_odmena')
+            except discord.HTTPException: logging.exception('Oznámení odměny')
+        await respond(i,f'Žádost #{rid} čeká na schválení.')
+
+@bot.tree.command(name='moje_aktivita',description='Body a odměny zaměstnance')
+async def activity_me(i:discord.Interaction):
+    if not i.guild or not employee(i.guild.id,i.user.id): return await respond(i,'Pouze zaměstnanci.')
+    await i.response.send_message(f'🦄 VANILLA | MOJE AKTIVITA\nBody: {activity_balance(i.guild.id,i.user.id)}',view=ActivityRewardView(),ephemeral=True)
+
+@bot.tree.command(name='aktivita_odmena',description='Schválí nebo zamítne žádost o odměnu')
+async def activity_review(i:discord.Interaction, zadost:int, schvalit:bool):
+    await defer(i)
+    if not i.guild or not owner(i.user): return await respond(i,'Pouze vedení.')
+    g=i.guild.id; now=int(time.time())
+    with db:
+        r=one("SELECT * FROM activity_rewards WHERE id=? AND g=? AND status='pending'",(zadost,g))
+        if not r: return await respond(i,'Žádost nenalezena nebo již vyřízena.')
+        if schvalit:
+            if not economy_cash_initialized(g): return await respond(i,'Nejdříve nastav kasu.')
+            before=economy_cash_balance(g); after=before-r['amount']
+            if after<0: return await respond(i,'Nedostatek peněz v kase.')
+            db.execute('UPDATE economy_cash SET balance=?,updated_at=?,updated_by=? WHERE g=?',(after,now,i.user.id,g))
+            db.execute('INSERT INTO economy_cash_history(g,type,amount,balance_before,balance_after,description,created_by,created_at,source_key) VALUES(?,?,?,?,?,?,?,?,?)',(g,'activity_reward',r['amount'],before,after,'Odměna aktivity',i.user.id,now,f'activity:{zadost}'))
+        db.execute('UPDATE activity_rewards SET status=?,reviewer=? WHERE id=?',('paid' if schvalit else 'rejected',i.user.id,zadost))
+    await respond(i,'Odměna zaevidována v kase; peníze předej ve hře.' if schvalit else 'Zamítnuto, body uvolněny.')
+
+@tasks.loop(seconds=60)
+async def activity_reminder_loop():
+    g=bot.get_guild(SERVER_ID)
+    if not g:return
+    now=int(time.time())
+    for r in db.execute("SELECT r.*,s.starts_at FROM shift_registrations r JOIN planned_shifts s ON s.id=r.shift_id AND s.g=r.g WHERE r.g=? AND s.status='open' AND r.status='registered' AND r.confirmation_deadline>? AND r.confirmation_message IS NOT NULL",(g.id,now)).fetchall():
+        if shift_has_absence(r['u'],r['starts_at']):continue
+        left=r['confirmation_deadline']-now
+        stage=2 if left<=180 else 1 if left<=600 else 0
+        if not stage:continue
+        if one('SELECT 1 FROM activity_reminders WHERE g=? AND shift_id=? AND u=? AND stage=?',(g.id,r['shift_id'],r['u'],stage)):continue
+        ch=g.get_channel(r['confirmation_channel'] or 0)
+        if not ch:continue
+        try:
+            await ch.send(f"<@{r['u']}> ⚠️ Potvrď účast: https://discord.com/channels/{g.id}/{ch.id}/{r['confirmation_message']} — do <t:{r['confirmation_deadline']}:R>.",delete_after=max(1,left),allowed_mentions=discord.AllowedMentions(users=True,roles=False,everyone=False))
+            write('INSERT OR IGNORE INTO activity_reminders VALUES(?,?,?,?)',(g.id,r['shift_id'],r['u'],stage))
+        except discord.HTTPException:logging.exception('Připomínka účasti')
+
+@bot.listen('on_ready')
+async def activity_ready():
+    if not activity_reminder_loop.is_running():activity_reminder_loop.start()
 
 
 if __name__ == "__main__":
