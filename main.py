@@ -16097,6 +16097,158 @@ async def career_rehire(i:discord.Interaction,clen:discord.Member):
     write('INSERT INTO career_history(g,u,actor,detail,stamp) VALUES(?,?,?,?,?)',(i.guild.id,clen.id,i.user.id,'Obnovení zaměstnance',int(time.time())))
     await respond(i,'Zaměstnanec obnoven.')
 
+# VANILLA | CONTROL CENTER
+CONTROL_CHANNEL=1580739008626167858
+RATING_CHANNEL=1580739050938306661
+RECOMMEND_CHANNEL=1580739087688798310
+REPORT_CHANNEL=1580739125575811262
+BACKUP_CHANNEL=1580739342572331160
+with db:
+    db.execute('CREATE TABLE IF NOT EXISTS control_ratings(id INTEGER PRIMARY KEY,g INTEGER,u INTEGER,actor INTEGER,stars INTEGER,note TEXT,stamp INTEGER)')
+    db.execute('CREATE TABLE IF NOT EXISTS control_posts(g INTEGER,kind TEXT,period TEXT,message INTEGER,PRIMARY KEY(g,kind,period))')
+
+def control_members(g):
+    return [(e,m) for e in db.execute('SELECT * FROM employees WHERE g=?',(g.id,)).fetchall() if (m:=g.get_member(e['u'])) and not owner(m) and position(m)[1] and not career_dismissed(g.id,m.id)]
+
+def control_scores(g,u):
+    now=int(time.time()); start=now-28*86400
+    rows=db.execute("SELECT r.* FROM shift_registrations r JOIN planned_shifts s ON s.id=r.shift_id AND s.g=r.g WHERE r.g=? AND r.u=? AND s.status='closed' AND s.starts_at>=?",(g,u,start)).fetchall()
+    rows=[r for r in rows if r['attendance_status'] in ('attended','absent') and r['confirmation_result']!='declined']
+    confirmed=[r for r in rows if r['confirmation_result'] in ('accepted','timeout')]
+    hours=(one('SELECT COALESCE(SUM(seconds),0) n FROM economy_shifts WHERE g=? AND u=? AND ended_at>=?',(g,u,start))['n'])/3600
+    rating=one('SELECT stars FROM control_ratings WHERE g=? AND u=? ORDER BY id DESC LIMIT 1',(g,u))
+    strikes=one('SELECT COUNT(*) n FROM strikes WHERE g=? AND u=? AND active=1',(g,u))['n']
+    score=round((30*sum(r['attendance_status']=='attended' for r in rows)/len(rows) if rows else 0)+min(25,hours/20*25)+(20*sum(r['confirmation_result']=='accepted' for r in confirmed)/len(confirmed) if confirmed else 0)+(rating['stars']*3 if rating else 0)+max(0,10-5*strikes))
+    return score,hours,len(rows),strikes,rating['stars'] if rating else None
+
+def control_recommend(g):
+    out=[]
+    for e,m in control_members(g):
+        score,hours,n,strikes,stars=control_scores(g.id,m.id)
+        pos=position(m)[0]; nextpos=next((l[l.index(pos)+1] for l in CAREER_LADDERS if pos in l[:-1]),None)
+        state=one('SELECT * FROM inactivity_state WHERE g=? AND u=?',(g.id,m.id))
+        last=one('SELECT MAX(ended_at) n FROM economy_shifts WHERE g=? AND u=?',(g.id,m.id))['n'] or (state['first_seen'] if state else int(time.time()))
+        days=(int(time.time())-last)//86400
+        if not e['started'] and days>=7 and not shift_has_absence(m.id,int(time.time())): action=f'Kontrola neaktivity ({days} dní)'
+        elif strikes>=3: action='Personální kontrola (striky)'
+        elif n>=3 and score>=85 and not strikes and nextpos: action=f'Povýšení → {nextpos}'
+        elif n>=3 and score>=80 and not strikes: action='Prémie'
+        elif n>=3 and score<40: action='Prověřit výkon / degradaci'
+        else: action='Bez doporučení / málo dat'
+        out.append((score,e,m,action,hours,n,strikes,stars))
+    return sorted(out,key=lambda r:-r[0])
+
+def control_embed(g):
+    members=control_members(g); active=[e for e,m in members if e['started']]
+    em=discord.Embed(title='🦄 VANILLA | CONTROL CENTER',description='🟢 OPEN' if economy_session(g.id) else '🔴 CLOSED',color=COLOR)
+    for name,value in [('Zaměstnanci',len(members)),('Právě pracují',len(active)),('Kasa',money(economy_cash_balance(g.id))),('Nevyplacené mzdy',money(economy_unpaid_wages(g.id)['total'])),('Čekající odměny',one("SELECT COUNT(*) n FROM activity_rewards WHERE g=? AND status='pending'",(g.id,))['n'])]: em.add_field(name=name,value=str(value))
+    em.add_field(name='Aktivní pracovní doba',value='\n'.join(f"{e['name']} • {duration(max(0,int(time.time())-e['started']))} • {money(max(0,int(time.time())-e['started'])*(e['rate'] or 0)//3600)}" for e in active)[:1024] or 'Nikdo',inline=False)
+    return em
+
+def control_rec_embed(g):
+    rows=control_recommend(g)
+    em=discord.Embed(title='📈 VANILLA | DOPORUČENÍ VEDENÍ',description='Posledních 28 dní • pouze doporučení, rozhoduje vedení. Hodiny: plný počet při 20 h. Bez hodnocení či docházky nejsou přiděleny body za chybějící údaje.',color=COLOR)
+    for score,e,m,action,hours,n,strikes,stars in rows[:20]: em.add_field(name=f"{e['name']} • {score}/100"[:256],value=f'{action}\n{hours:.1f} h | {n} směn | {strikes} striků | hodnocení {stars or "—"}',inline=False)
+    if len(rows)>20: em.set_footer(text='Prvních 20 podle skóre; individuální statistiky jsou v personálním panelu.')
+    return em
+
+class ControlRatingModal(discord.ui.Modal,title='Hodnocení zaměstnance'):
+    stars=discord.ui.TextInput(label='Hvězdičky 1–5',max_length=1)
+    note=discord.ui.TextInput(label='Soukromá poznámka',style=discord.TextStyle.paragraph,max_length=500,required=False)
+    def __init__(self,u,actor):
+        super().__init__(); self.u=u; self.actor=actor
+    async def on_submit(self,i):
+        if not i.guild or not owner(i.user) or i.user.id!=self.actor: return await respond(i,'Bez oprávnění.')
+        if str(self.stars) not in ('1','2','3','4','5'): return await respond(i,'Zadej číslo 1–5.')
+        write('INSERT INTO control_ratings(g,u,actor,stars,note,stamp) VALUES(?,?,?,?,?,?)',(i.guild.id,self.u,i.user.id,int(str(self.stars)),str(self.note),int(time.time())))
+        ch=i.guild.get_channel(RATING_CHANNEL)
+        if ch: await ch.send(embed=discord.Embed(title='⭐ Hodnocení',description=f'<@{self.u}> • {self.stars}/5\n{self.note}\nHodnotil: {i.user.mention}',color=COLOR),allowed_mentions=discord.AllowedMentions.none())
+        await respond(i,'Hodnocení uloženo.')
+
+class ControlRatingPicker(EmployeePicker):
+    async def selected(self,i,m): await i.response.send_modal(ControlRatingModal(m.id,i.user.id))
+
+class ControlPanel(discord.ui.View):
+    def __init__(self): super().__init__(timeout=None)
+    async def interaction_check(self,i):
+        if i.guild and i.guild.id==SERVER_ID and owner(i.user): return True
+        await respond(i,'Pouze vedení.'); return False
+    @discord.ui.button(label='OTEVŘÍT',style=discord.ButtonStyle.success,custom_id='control:open')
+    async def opening(self,i,b): await economy_open(i)
+    @discord.ui.button(label='UZAVŘÍT',style=discord.ButtonStyle.danger,custom_id='control:close')
+    async def closing(self,i,b): await economy_close(i)
+    @discord.ui.button(label='HODNOTIT',custom_id='control:rating')
+    async def rating(self,i,b): await open_employee_picker(i,'rating',ControlRatingPicker)
+    @discord.ui.button(label='DOPORUČENÍ',custom_id='control:recommend')
+    async def recommend(self,i,b): await i.response.send_message(embed=control_rec_embed(i.guild),ephemeral=True)
+    @discord.ui.button(label='PERSONÁLNÍ PANEL',custom_id='control:career')
+    async def career(self,i,b): await i.response.send_message('Personální management',view=CareerPanel(),ephemeral=True)
+    @discord.ui.button(label='STRIKY',custom_id='control:strikes',row=1)
+    async def strikes(self,i,b): await open_strikes(i,'add')
+    @discord.ui.button(label='EKONOMIKA',custom_id='control:economy',row=1)
+    async def economy(self,i,b): await economy_status(i)
+    @discord.ui.button(label='REPORT',custom_id='control:report',row=1)
+    async def report(self,i,b): await i.response.send_message(embed=economy_weekly_embed(i.guild.id),ephemeral=True)
+    @discord.ui.button(label='ODMĚNY',custom_id='control:rewards',row=1)
+    async def rewards(self,i,b): await respond(i,f'Žádosti: <#{REWARD_CHANNEL}> • schválení /aktivita_odmena')
+    @discord.ui.button(label='SMĚNY',custom_id='control:shifts',row=1)
+    async def shifts(self,i,b): await respond(i,f'Správa směn: <#{SHIFT_MANAGEMENT_CHANNEL}>')
+
+async def control_publish(g,channel,kind,period,embed,view=None,once=False):
+    ch=g.get_channel(channel)
+    if not ch: return
+    old=one('SELECT message FROM control_posts WHERE g=? AND kind=? AND period=?',(g.id,kind,period))
+    if old:
+        if once:return
+        try:
+            msg=await ch.fetch_message(old['message']); await msg.edit(embed=embed,view=view); return
+        except discord.NotFound: pass
+    msg=await ch.send(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
+    write('INSERT OR REPLACE INTO control_posts VALUES(?,?,?,?)',(g.id,kind,period,msg.id))
+
+@bot.tree.command(name='nastavit_control_center',description='Vytvoří nebo aktualizuje hlavní panel')
+async def control_setup(i:discord.Interaction):
+    await defer(i)
+    if not i.guild or i.guild.id!=SERVER_ID or not owner(i.user):return await respond(i,'Pouze vedení.')
+    await control_publish(i.guild,CONTROL_CHANNEL,'panel','current',control_embed(i.guild),ControlPanel())
+    await respond(i,'Control Center nastaven.')
+
+@tasks.loop(minutes=1)
+async def control_loop():
+    g=bot.get_guild(SERVER_ID)
+    if not g:return
+    try: await control_publish(g,CONTROL_CHANNEL,'panel','current',control_embed(g),ControlPanel())
+    except Exception: logging.exception('Control panel')
+    now=datetime.now(ZoneInfo('Europe/Prague'))
+    if now.minute%10==0:
+        try: await control_publish(g,RECOMMEND_CHANNEL,'recommend','current',control_rec_embed(g))
+        except Exception: logging.exception('Doporučení')
+    if now.weekday()==0:
+        try: await control_publish(g,REPORT_CHANNEL,'report',(now-timedelta(days=7)).strftime('%G-%V'),economy_weekly_embed(g.id,1),once=True)
+        except Exception: logging.exception('Týdenní report')
+    # SQLite online backup, never post sensitive database contents to Discord.
+    day=now.strftime('%Y-%m-%d'); dest=DATA/'backups'
+    try:
+        if not one("SELECT 1 FROM control_posts WHERE g=? AND kind='backup' AND period=?",(g.id,day)):
+            dest.mkdir(exist_ok=True)
+            for source,name in ((db,'vanilla'),(adb,'omluvenky')):
+                target=dest/f'{name}-{day}.db'; tmp=target.with_suffix('.tmp')
+                with sqlite3.connect(tmp) as copy: source.backup(copy)
+                os.replace(tmp,target)
+            write("INSERT OR REPLACE INTO control_posts VALUES(?,'backup',?,0)",(g.id,day))
+            for path in dest.glob('*.db'):
+                if path.stat().st_mtime<time.time()-14*86400:path.unlink()
+            ch=g.get_channel(BACKUP_CHANNEL)
+            if ch: await ch.send(f'💾 Záloha {day} uložena do /data/backups. Uchování 14 dní. Databáze se neposílá do Discordu.')
+    except Exception: logging.exception('Záloha databáze')
+
+@bot.listen('on_ready')
+async def control_ready():
+    if not getattr(bot,'control_registered',False):
+        bot.add_view(ControlPanel()); bot.control_registered=True
+    if not control_loop.is_running():control_loop.start()
+
+
 if __name__ == "__main__":
     
     token = os.getenv(
