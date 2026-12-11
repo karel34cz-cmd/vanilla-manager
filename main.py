@@ -2173,45 +2173,68 @@ def strikes_allowed(i):
     )
 
 
-async def open_strikes(i, action):
-
-    if not strikes_allowed(i):
-        return await respond(i, "❌ Pouze vedení.")
-
-    await i.response.send_message(
-        "👤 Vyber zaměstnance Vanilla Unicorn:",
-        view=StrikeEmployeeView(action, i.user.id),
-        ephemeral=True
-    )
-
-
-class StrikeEmployeeView(SafeView):
-
-    def __init__(self, action, reviewer):
+class EmployeePicker(SafeView):
+    def __init__(self, action, reviewer, members):
         super().__init__(timeout=300)
-        self.action = action
-        self.reviewer = reviewer
+        self.action, self.reviewer, self.members = action, reviewer, members
+        self.page = 0
+        self.build()
 
-    @discord.ui.select(
-        cls=discord.ui.UserSelect,
-        placeholder="Vyhledej zaměstnance...",
-        min_values=1,
-        max_values=1
-    )
-    async def select_employee(self, i, select):
+    def build(self):
+        self.clear_items()
+        pages = (len(self.members) + 24) // 25
+        options = [discord.SelectOption(label=name[:100], value=str(uid), description=pos[:100]) for uid, name, pos in self.members[self.page*25:(self.page+1)*25]]
+        sel = discord.ui.Select(placeholder=f'Zaměstnanci • {self.page+1}/{pages}', options=options)
+        async def choose(i):
+            if not await self.allowed(i): return
+            uid = int(sel.values[0])
+            try:
+                m = await i.guild.fetch_member(uid)
+            except discord.HTTPException:
+                return await respond(i, 'Člen již není dostupný.')
+            if not employee(i.guild.id, uid) or owner(m) or not position(m)[1] or career_dismissed(i.guild.id, uid):
+                return await respond(i, 'Zaměstnanec již není aktivní.')
+            await self.selected(i, m)
+        sel.callback = choose
+        self.add_item(sel)
+        for label, delta in [('◀ Předchozí', -1), ('Další ▶', 1)]:
+            btn = discord.ui.Button(label=label, row=1, disabled=not 0 <= self.page+delta < pages)
+            async def move(i, delta=delta):
+                if not await self.allowed(i): return
+                self.page += delta
+                self.build()
+                await i.response.edit_message(view=self)
+            btn.callback = move
+            self.add_item(btn)
 
+    async def allowed(self, i):
         if not strikes_allowed(i) or i.user.id != self.reviewer:
-            return await respond(i, "❌ Bez oprávnění.")
+            await respond(i, '❌ Bez oprávnění.')
+            return False
+        return True
 
-        m = select.values[0]
+async def open_employee_picker(i, action, view_class):
+    if not strikes_allowed(i): return await respond(i, 'Pouze vedení.')
+    await i.response.defer(ephemeral=True, thinking=True)
+    g = i.guild
+    try:
+        members = {m.id: m async for m in g.fetch_members(limit=None)}
+    except discord.HTTPException:
+        return await respond(i, 'Nepodařilo se načíst všechny členy. Zkontroluj Server Members Intent.')
+    rows = []
+    for e in db.execute('SELECT u,name FROM employees WHERE g=?', (g.id,)):
+        m = members.get(e['u'])
+        if m and not owner(m) and position(m)[1] and not career_dismissed(g.id,m.id):
+            rows.append((m.id, str(e['name'] or m.display_name), position(m)[0]))
+    rows.sort(key=lambda r: (r[2].casefold(),r[1].casefold(),r[0]))
+    if not rows: return await respond(i, 'Žádní aktivní evidovaní zaměstnanci.')
+    await i.followup.send(f'Vyber zaměstnance • celkem {len(rows)}:', view=view_class(action,i.user.id,rows), ephemeral=True)
 
-        e = employee(i.guild.id, m.id)
+async def open_strikes(i, action):
+    await open_employee_picker(i, action, StrikeEmployeeView)
 
-        if not e:
-            return await respond(
-                i, "❌ Tento člen není evidovaný zaměstnanec."
-            )
-
+class StrikeEmployeeView(EmployeePicker):
+    async def selected(self, i, m):
         if self.action == "add":
 
             if not isinstance(m, discord.Member) or not position(m)[1]:
@@ -2230,7 +2253,6 @@ class StrikeEmployeeView(SafeView):
         elif self.action == "search":
 
             await show_employee_strikes(i, m.id)
-
 
 
 # ==========================================
@@ -15907,15 +15929,8 @@ class CareerPositionView(discord.ui.View):
     async def choose(self,i):
         await career_change(i,self.member,self.children[0].values[0])
 
-class CareerMemberView(discord.ui.View):
-    def __init__(self, action):
-        super().__init__(timeout=120)
-        self.action=action
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder='Vyber zaměstnance')
-    async def choose(self,i,sel):
-        if not owner(i.user): return await respond(i,'Pouze vedení.')
-        m=sel.values[0]
-        if not isinstance(m,discord.Member) or not employee(i.guild.id,m.id) or owner(m): return await respond(i,'Neplatný zaměstnanec.')
+class CareerMemberView(EmployeePicker):
+    async def selected(self,i,m):
         pos=position(m)[0]
         if self.action=='change':
             return await i.response.send_message('Vyber novou pozici:',view=CareerPositionView(m),ephemeral=True)
@@ -15930,7 +15945,7 @@ class CareerMemberView(discord.ui.View):
             if pos in ladder:
                 n=ladder.index(pos)+(1 if self.action=='up' else -1)
                 if 0<=n<len(ladder): return await career_change(i,m,ladder[n])
-        await respond(i,'Pro tuto pozici není další stupeň. Použij změnu pozice.')
+        await respond(i,'Zaměstnanec již dosáhl nejvyšší možné pozice ve svém oddělení.' if self.action=='up' else 'Zaměstnanec již nemá nižší stupeň ve svém oddělení.')
 
 class CareerPanel(discord.ui.View):
     def __init__(self): super().__init__(timeout=None)
@@ -15948,7 +15963,7 @@ class CareerPanel(discord.ui.View):
     async def fire(self,i,b): await self.pick(i,'fire')
     async def pick(self,i,action):
         if not owner(i.user): return await respond(i,'Pouze vedení.')
-        await i.response.send_message('Vyber zaměstnance:',view=CareerMemberView(action),ephemeral=True)
+        await open_employee_picker(i, action, CareerMemberView)
 
 @bot.tree.command(name='nastavit_karieru',description='Vytvoří personální panel')
 async def career_setup(i:discord.Interaction):
