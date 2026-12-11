@@ -7677,7 +7677,7 @@ def economy_panel_embed(guild_id):
     data = economy_totals(session) if session else None
 
     em = discord.Embed(
-        title="🦄 VANILLA UNICORN | ECONOMY SYSTEM",
+        title="🦄 VANILLA UNICORN | EKONOMIKA & MANAGEMENT",
         description=(
             "🟢 **PODNIK OTEVŘEN**"
             if session else
@@ -7764,9 +7764,19 @@ def economy_panel_embed(guild_id):
             inline=False
         )
 
-    em.set_footer(
-        text="Vanilla Unicorn | Economy 2.0"
-    )
+    guild = bot.get_guild(guild_id)
+    if guild:
+        members = control_members(guild)
+        em.add_field(name="👥 Zaměstnanci", value=str(len(members)))
+        em.add_field(name="🟢 Právě pracují", value=str(sum(bool(e['started']) for e,m in members)))
+        em.add_field(name="🎁 Čekající odměny", value=str(one("SELECT COUNT(*) n FROM activity_rewards WHERE g=? AND status='pending'", (guild_id,))['n']))
+        try:
+            recs = control_recommend(guild)
+            em.add_field(name="📈 Doporučeni k povýšení", value=str(sum(r[3].startswith('Povýšení') for r in recs)))
+            em.add_field(name="⚠️ Neaktivita", value=str(sum(r[3].startswith('Kontrola neaktivity') for r in recs)))
+        except Exception:
+            logging.exception('Přehled doporučení')
+    em.set_footer(text="Vanilla Unicorn | Ekonomika & Management • aktualizace 60 s")
 
     return em
 
@@ -8114,6 +8124,12 @@ class EconomyView(SafeView):
             )
         )
 
+
+
+    @discord.ui.button(label="PERSONÁLNÍ MANAGEMENT", emoji="👑", style=discord.ButtonStyle.primary, custom_id="vm:economy:management", row=0)
+    async def management(self, i, b):
+        if not strikes_allowed(i): return await respond(i, 'Pouze vedení.')
+        await i.response.send_message(embed=control_embed(i.guild), view=ManagementView(), ephemeral=True)
 
 
 # ==========================================
@@ -16194,6 +16210,29 @@ class ControlPanel(discord.ui.View):
     @discord.ui.button(label='SMĚNY',custom_id='control:shifts',row=1)
     async def shifts(self,i,b): await respond(i,f'Správa směn: <#{SHIFT_MANAGEMENT_CHANNEL}>')
 
+class ManagementView(discord.ui.View):
+    def __init__(self): super().__init__(timeout=300)
+    async def interaction_check(self,i):
+        if strikes_allowed(i): return True
+        await respond(i,'Pouze vedení.'); return False
+    @discord.ui.button(label='DOPORUČENÍ',emoji='📈',row=0)
+    async def recommendations(self,i,b): await i.response.send_message(embed=control_rec_embed(i.guild),ephemeral=True)
+    @discord.ui.button(label='ZAMĚSTNANCI / HISTORIE',emoji='👥',row=0)
+    async def career(self,i,b): await i.response.send_message('Personální management',view=CareerPanel(),ephemeral=True)
+    @discord.ui.button(label='HODNOCENÍ',emoji='⭐',row=1)
+    async def rating(self,i,b): await open_employee_picker(i,'rating',ControlRatingPicker)
+    @discord.ui.button(label='STRIKY',emoji='⚠️',row=1)
+    async def strikes(self,i,b): await i.response.send_message(f'Správa striků: <#{STRIKES_CHANNEL}>',ephemeral=True)
+    @discord.ui.button(label='ODMĚNY',emoji='🎁',row=2)
+    async def rewards(self,i,b): await respond(i,f'Žádosti: <#{REWARD_CHANNEL}> • /aktivita_odmena')
+    @discord.ui.button(label='AKTIVITA',emoji='🏆',row=2)
+    async def activity(self,i,b): await respond(i,f'Žebříček: <#{RANK_CHANNEL}> • Neaktivita: <#{INACTIVE_CHANNEL}>')
+    @discord.ui.button(label='KDO PRACUJE',emoji='🟢',row=3)
+    async def workers(self,i,b): await i.response.send_message(embed=control_embed(i.guild),ephemeral=True)
+    @discord.ui.button(label='TÝDENNÍ REPORT',emoji='📊',row=3)
+    async def report(self,i,b): await i.response.send_message(embed=economy_weekly_embed(i.guild.id),ephemeral=True)
+
+
 async def control_publish(g,channel,kind,period,embed,view=None,once=False):
     ch=g.get_channel(channel)
     if not ch: return
@@ -16208,17 +16247,13 @@ async def control_publish(g,channel,kind,period,embed,view=None,once=False):
 
 @bot.tree.command(name='nastavit_control_center',description='Vytvoří nebo aktualizuje hlavní panel')
 async def control_setup(i:discord.Interaction):
-    await defer(i)
     if not i.guild or i.guild.id!=SERVER_ID or not owner(i.user):return await respond(i,'Pouze vedení.')
-    await control_publish(i.guild,CONTROL_CHANNEL,'panel','current',control_embed(i.guild),ControlPanel())
-    await respond(i,'Control Center nastaven.')
+    await nastavit_ekonomiku.callback(i)
 
 @tasks.loop(minutes=1)
 async def control_loop():
     g=bot.get_guild(SERVER_ID)
     if not g:return
-    try: await control_publish(g,CONTROL_CHANNEL,'panel','current',control_embed(g),ControlPanel())
-    except Exception: logging.exception('Control panel')
     now=datetime.now(ZoneInfo('Europe/Prague'))
     if now.minute%10==0:
         try: await control_publish(g,RECOMMEND_CHANNEL,'recommend','current',control_rec_embed(g))
@@ -16245,7 +16280,7 @@ async def control_loop():
 @bot.listen('on_ready')
 async def control_ready():
     if not getattr(bot,'control_registered',False):
-        bot.add_view(ControlPanel()); bot.control_registered=True
+        bot.control_registered=True
     if not control_loop.is_running():control_loop.start()
 
 
