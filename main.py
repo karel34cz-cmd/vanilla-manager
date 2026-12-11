@@ -8129,7 +8129,7 @@ class EconomyView(SafeView):
     @discord.ui.button(label="PERSONÁLNÍ MANAGEMENT", emoji="👑", style=discord.ButtonStyle.primary, custom_id="vm:economy:management", row=0)
     async def management(self, i, b):
         if not strikes_allowed(i): return await respond(i, 'Pouze vedení.')
-        await i.response.send_message(embed=control_embed(i.guild), view=ManagementView(), ephemeral=True)
+        await i.response.send_message(embed=control_embed(i.guild), view=PersonnelManagementView(), ephemeral=True)
 
 
 # ==========================================
@@ -16210,7 +16210,7 @@ class ControlPanel(discord.ui.View):
     @discord.ui.button(label='SMĚNY',custom_id='control:shifts',row=1)
     async def shifts(self,i,b): await respond(i,f'Správa směn: <#{SHIFT_MANAGEMENT_CHANNEL}>')
 
-class ManagementView(discord.ui.View):
+class PersonnelManagementView(SafeView):
     def __init__(self): super().__init__(timeout=300)
     async def interaction_check(self,i):
         if strikes_allowed(i): return True
