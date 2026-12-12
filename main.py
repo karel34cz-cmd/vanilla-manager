@@ -15977,6 +15977,10 @@ class CareerPanel(discord.ui.View):
     async def history(self,i,b): await self.pick(i,'history')
     @discord.ui.button(label='PROPUSTIT',style=discord.ButtonStyle.danger,custom_id='career:fire',row=1)
     async def fire(self,i,b): await self.pick(i,'fire')
+    @discord.ui.button(label='DOPORUČENÍ',custom_id='career:recommend',row=1)
+    async def recommend(self,i,b):
+        if not owner(i.user): return await respond(i,'Pouze vedení.')
+        await i.response.send_message(embed=control_rec_embed(i.guild),ephemeral=True)
     async def pick(self,i,action):
         if not owner(i.user): return await respond(i,'Pouze vedení.')
         await open_employee_picker(i, action, CareerMemberView)
@@ -15995,6 +15999,10 @@ with db:
 
 @tasks.loop(minutes=10)
 async def activity_public_loop():
+    async with activity_panel_lock:
+        await activity_public_update()
+
+async def activity_public_update():
     g=bot.get_guild(SERVER_ID)
     if not g:return
     now=datetime.now(ZoneInfo('Europe/Prague'))
@@ -16282,6 +16290,112 @@ async def control_ready():
     if not getattr(bot,'control_registered',False):
         bot.control_registered=True
     if not control_loop.is_running():control_loop.start()
+
+
+# VANILLA | STALE PANELY AKTIVITY
+activity_panel_lock = asyncio.Lock()
+
+def panel_employees(g):
+    return [e for e in db.execute('SELECT * FROM employees WHERE g=?',(g.id,)) if (m:=g.get_member(e['u'])) and not owner(m) and position(m)[1] and not career_dismissed(g.id,m.id)]
+
+def panel_inactive(g):
+    now=int(time.time()); result=[]
+    for e in panel_employees(g):
+        if e['started'] or shift_has_absence(e['u'],now): continue
+        last=one('SELECT MAX(ended_at) n FROM economy_shifts WHERE g=? AND u=?',(g.id,e['u']))['n']
+        state=one('SELECT first_seen FROM inactivity_state WHERE g=? AND u=?',(g.id,e['u']))
+        days=(now-(last or (state['first_seen'] if state else now)))//86400
+        if days>=3: result.append((e['u'],days))
+    return sorted(result,key=lambda x:-x[1])
+
+def panel_lines(rows):
+    return '\n'.join(rows)[:3900] or 'Zatím žádné záznamy.'
+
+def panel_embed(title,description):
+    em=discord.Embed(title=title,description=description,color=COLOR,timestamp=datetime.now(ZoneInfo('Europe/Prague')))
+    em.set_footer(text='Vanilla Unicorn | Aktualizace každých 10 minut')
+    return em
+
+class ActivityPanelView(SafeView):
+    def __init__(self,kind):
+        super().__init__(timeout=None)
+        actions={'reward':[('SCHVÁLIT ODMĚNU','approve'),('ZAMÍTNOUT','reject'),('HISTORIE ODMĚN','rewards')], 'inactive':[('ZOBRAZIT NEAKTIVNÍ','inactive'),('OMLUVENKY','absence')], 'history':[('VYBRAT ZAMĚSTNANCE','person'),('CELKOVÁ HISTORIE','history')], 'career':[('DOPORUČENÍ','recommend')]}
+        for label,action in actions.get(kind,[]):
+            b=discord.ui.Button(label=label,custom_id='activitypanel:'+action,style=discord.ButtonStyle.success if action=='approve' else discord.ButtonStyle.danger if action=='reject' else discord.ButtonStyle.secondary)
+            async def cb(i,action=action):
+                if not i.guild or not owner(i.user): return await respond(i,'Pouze vedení.')
+                g=i.guild
+                if action in ('approve','reject'):
+                    rows=db.execute("SELECT * FROM activity_rewards WHERE g=? AND status='pending' ORDER BY id LIMIT 25",(g.id,)).fetchall()
+                    if not rows:return await respond(i,'Žádné čekající žádosti.')
+                    v=discord.ui.View(timeout=120)
+                    s=discord.ui.Select(placeholder='Vyber žádost',options=[discord.SelectOption(label=f"#{r['id']} | {money(r['amount'])}",description=str(r['u']),value=str(r['id'])) for r in rows])
+                    async def choose(j):
+                        if j.user.id!=i.user.id or not owner(j.user):return await respond(j,'Bez oprávnění.')
+                        await activity_review.callback(j,int(s.values[0]),action=='approve')
+                    s.callback=choose;v.add_item(s)
+                    return await i.response.send_message('Vyber žádost k vyřízení:',view=v,ephemeral=True)
+                if action=='person':return await open_employee_picker(i,'history',CareerMemberView)
+                if action=='recommend':return await i.response.send_message(embed=control_rec_embed(g),ephemeral=True)
+                if action=='absence':
+                    rows=adb.execute("SELECT * FROM omluvenky WHERE status='approved' ORDER BY id DESC LIMIT 20").fetchall()
+                    lines=[f"<@{r['user_id']}> • {r['date_from']} – {r['date_to']}" for r in rows]
+                elif action=='inactive':lines=[f'<@{u}> • {d} dní' for u,d in panel_inactive(g)]
+                elif action=='rewards':lines=[f"#{r['id']} • <@{r['u']}> • {money(r['amount'])} • {r['status']}" for r in db.execute('SELECT * FROM activity_rewards WHERE g=? ORDER BY id DESC LIMIT 20',(g.id,))]
+                else:lines=[f"<@{r['u']}> • {r['kind']} • {r['points']:+d} bodů" for r in db.execute('SELECT * FROM activity_events WHERE g=? ORDER BY stamp DESC LIMIT 30',(g.id,))]
+                await i.response.send_message(embed=panel_embed('VANILLA | PŘEHLED',panel_lines(lines)),ephemeral=True)
+            b.callback=cb;self.add_item(b)
+
+async def publish_activity_panels(g):
+    async with activity_panel_lock:
+        now=datetime.now(ZoneInfo('Europe/Prague')); start=int((now.replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=now.weekday())).timestamp())
+        users={e['u'] for e in panel_employees(g)}
+        scores=[r for r in db.execute('SELECT u,SUM(points) n FROM activity_events WHERE g=? AND stamp>=? GROUP BY u ORDER BY n DESC,u',(g.id,start)) if r['u'] in users and r['n']>0]
+        pending=db.execute("SELECT * FROM activity_rewards WHERE g=? AND status='pending' ORDER BY id",(g.id,)).fetchall()
+        inactive=panel_inactive(g)
+        history=db.execute('SELECT * FROM activity_events WHERE g=? ORDER BY stamp DESC LIMIT 10',(g.id,)).fetchall()
+        week=f"Aktuální favorit: <@{scores[0]['u']}> • {scores[0]['n']} bodů" if scores else 'Zatím bez favorita.'
+        panels=[(WEEK_CHANNEL,'week',panel_embed('🏆 VANILLA | ZAMĚSTNANEC TÝDNE',week+'\nOdměna: $75 000\nVyhodnocení v neděli od 20:00'),None),
+        (REWARD_CHANNEL,'reward',panel_embed('🎁 VANILLA | SCHVALOVÁNÍ ODMĚN',f"Čekající žádosti: **{len(pending)}**\nCelkem: **{money(sum(r['amount'] for r in pending))}**\n\n"+panel_lines([f"#{r['id']} • <@{r['u']}> • {money(r['amount'])}" for r in pending[:20]])),ActivityPanelView('reward')),
+        (INACTIVE_CHANNEL,'inactive',panel_embed('⚠️ VANILLA | NEAKTIVITA',f"3–6 dní: {sum(3<=d<7 for u,d in inactive)}\n7–13 dní: {sum(7<=d<14 for u,d in inactive)}\n14+ dní: {sum(d>=14 for u,d in inactive)}\n\n"+panel_lines([f'<@{u}> • {d} dní' for u,d in inactive[:20]])),ActivityPanelView('inactive')),
+        (CAREER_CHANNEL,'career',panel_embed('📈 VANILLA | KARIÉRNÍ MANAGEMENT','Správa pozic, statistiky a historie zaměstnanců.'),CareerPanel()),
+        (ACTIVITY_HISTORY_CHANNEL,'history',panel_embed('📜 VANILLA | HISTORIE AKTIVITY',panel_lines([f"<@{r['u']}> • {r['kind']} • {r['points']:+d} bodů" for r in history])),ActivityPanelView('history'))]
+        errors=[]
+        for channel,kind,em,view in panels:
+            try:
+                if not g.get_channel(channel):raise ValueError('Kanál nenalezen')
+                await control_publish(g,channel,'activity_panel_'+kind,'current',em,view)
+            except Exception:
+                errors.append(kind);logging.exception('Panel aktivity %s',kind)
+        return errors
+
+@bot.tree.command(name='nastavit_aktivitu',description='Vytvoří nebo aktualizuje všech šest panelů aktivity')
+async def setup_activity_panels(i:discord.Interaction):
+    if not i.guild or i.guild.id!=SERVER_ID or not owner(i.user):return await respond(i,'Pouze vedení.')
+    await defer(i)
+    write("INSERT OR REPLACE INTO activity_config VALUES('panels_enabled',1)")
+    errors=await publish_activity_panels(i.guild)
+    try:
+        # Existing leaderboard uses its own stored message ID.
+        if not i.guild.get_channel(RANK_CHANNEL):raise ValueError('Kanál nenalezen')
+        async with activity_panel_lock:
+            await activity_public_update()
+    except Exception:
+        errors.append('rank');logging.exception('Žebříček')
+    await respond(i,'Panely aktualizovány.' if not errors else 'Nepodařilo se aktualizovat: '+', '.join(errors))
+
+@tasks.loop(minutes=10)
+async def activity_panels_loop():
+    g=bot.get_guild(SERVER_ID)
+    if g and one("SELECT value FROM activity_config WHERE key='panels_enabled'"):
+        await publish_activity_panels(g)
+
+@bot.listen('on_ready')
+async def activity_panels_ready():
+    if not getattr(bot,'activity_panels_registered',False):
+        for kind in ('reward','inactive','history'):bot.add_view(ActivityPanelView(kind))
+        bot.activity_panels_registered=True
+    if not activity_panels_loop.is_running():activity_panels_loop.start()
 
 
 if __name__ == "__main__":
