@@ -1585,15 +1585,17 @@ class PayView(SafeView):
             e = employee(self.g, self.u)
             total = paid(self.g, self.u)
 
-            if (
-                total != self.previous
-                or e["earned"] - total != self.amount
-                or e["started"]
-            ):
-                return await respond(
-                    i,
-                    "Výplata se změnila. Otevři nový přehled."
-                )
+            if e is None:
+                return await respond(i, "Zaměstnanec nebyl nalezen.")
+
+            if total != self.previous or e["earned"] - total != self.amount:
+                return await respond(i, "Výplata se změnila. Otevři nový přehled.")
+
+            if self.amount <= 0:
+                return await respond(i, "Není co vyplatit.")
+
+            # Vyplácíme pouze již dokončené směny. Aktivní směna
+            # zůstává nedotčená a připíše se až při ukončení.
 
             if not economy_cash_initialized(self.g):
                 return await respond(
