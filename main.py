@@ -1256,6 +1256,15 @@ class WorkView(SafeView):
 
             if start:
 
+                # Provoz musí být skutečně otevřený v ekonomice, ne jen naplánovaný.
+                closed_message = (
+                    "❌ Pracovní dobu nelze zahájit. "
+                    "Unicorn je momentálně uzavřen. Vyčkej na otevření podniku."
+                )
+
+                if not economy_session(e["g"]):
+                    return await respond(i, closed_message)
+
                 if e["started"]:
                     return await respond(
                         i, "Směna už běží."
@@ -1268,11 +1277,20 @@ class WorkView(SafeView):
                         i, "Nemáš placenou pracovní roli."
                     )
 
-                write(
+                # Ověř stav podniku i přímo při zápisu, aby nešlo spustit
+                # směnu těsně po souběžné uzávěrce provozu.
+                result = write(
                     "UPDATE employees SET started=?,rate=? "
-                    "WHERE g=? AND u=?",
+                    "WHERE g=? AND u=? AND started IS NULL "
+                    "AND EXISTS (SELECT 1 FROM economy_sessions "
+                    "WHERE g=employees.g AND status='open')",
                     (now, rate, e["g"], e["u"])
                 )
+
+                if result.rowcount != 1:
+                    if not economy_session(e["g"]):
+                        return await respond(i, closed_message)
+                    return await respond(i, "Směnu nelze zahájit. Zkus to znovu.")
 
                 msg = "🟢 Směna zahájena."
 
@@ -1440,40 +1458,43 @@ class WorkView(SafeView):
         pos, _ = position(m)
         
         roles = {r.name.casefold() for r in m.roles}
+        # Jednořádková visačka bez herních barev a formátovacích kódů.
+        name = " ".join(e["name"].split())
+
         if "majitel" in roles:
             return await respond(
                 i,
-                f"```/stav ~q~Vanilla Unicorn~n~~p~MAJITEL~w~~n~{e['name']}```"
+                f"```/stav UNICORN MAJITEL {name}```"
             )
 
         if "spolumajitelka" in roles:
             return await respond(
                 i,
-                f"```/stav ~q~Vanilla Unicorn~n~~p~SPOLUMAJITELKA~n~~w~{e['name']}```"
+                f"```/stav UNICORN SPOLUMAJITELKA {name}```"
             )
 
         if "spolumajitel" in roles:
             return await respond(
                 i,
-                f"```/stav ~q~Vanilla Unicorn~n~~p~SPOLUMAJITEL~n~~w~{e['name']}```"
+                f"```/stav UNICORN SPOLUMAJITEL {name}```"
             )
 
         if "manažer" in roles:
             return await respond(
                 i,
-                f"```/stav ~q~Vanilla Unicorn~n~~p~MANAZER~n~~w~{e['name']}```"
+                f"```/stav UNICORN MANAZER {name}```"
             )
         labels = {
-            "Pokladník": "POKLADNÍ",
-            "Vedení Security": "HL.SECURITY",
+            "Pokladník": "POKLADNIK",
+            "Vedení Security": "HL SECURITY",
             "Security": "SECURITY",
-            "Zk.security": "ZK.SECURITY",
-            "Zk.barman": "ZK.BARMAN",
+            "Zk.security": "ZK SECURITY",
+            "Zk.barman": "ZK BARMAN",
             "Barman": "BARMAN",
-            "Hlavní barman": "HL.BARMAN",
+            "Hlavní barman": "HL BARMAN",
             "DJ": "DJ",
-            "Manažer": "MANAŽER",
-            "Tanečnice": "TANEČNICE"
+            "Manažer": "MANAZER",
+            "Tanečnice": "TANECNICE"
         }
 
         if pos not in labels:
@@ -1483,8 +1504,7 @@ class WorkView(SafeView):
 
         await respond(
             i,
-            f"```/stav ~q~Vanilla Unicorn~p~~n~"
-            f"{labels[pos]}~n~~w~{e['name']}```"
+            f"```/stav UNICORN {labels[pos]} {name}```"
         )
 
     # ======================================
